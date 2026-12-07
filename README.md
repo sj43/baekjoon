@@ -23,7 +23,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 59문제
+총 60문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -75,6 +75,7 @@ python tools\editor\server.py --port 8765
 | [11053](https://www.acmicpc.net/problem/11053) | 가장 긴 증가하는 부분 수열 | C++ | [11053.cpp](11053.cpp) |
 | [11517](https://www.acmicpc.net/problem/11517) | Positive Con Sequences | Python 3 | [11517.py](11517.py) |
 | [11717](https://www.acmicpc.net/problem/11717) | Wall Making Game | C++ | [11717.cpp](11717.cpp) |
+| [11723](https://www.acmicpc.net/problem/11723) | 집합 | Python 3 | [11723.py](11723.py) |
 | [11726](https://www.acmicpc.net/problem/11726) | 2×n 타일링 | C++ | [11726.cpp](11726.cpp) |
 | [14500](https://www.acmicpc.net/problem/14500) | 테트로미노 | C++ | [14500.cpp](14500.cpp) |
 | [14746](https://www.acmicpc.net/problem/14746) | Closest Pair | C++ | [14746.cpp](14746.cpp) |
