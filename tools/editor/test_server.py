@@ -32,6 +32,10 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r["stdout"], "1 2\n한글\n")
         self.assertFalse(r["timed_out"])
 
+    def test_starter_template_runs_cleanly(self):
+        r = server.run_code(server.STARTER_CODE, "1 2\n")
+        self.assertEqual((r["exit_code"], r["stdout"], r["stderr"]), (0, "", ""))
+
     def test_traceback_hides_temp_path(self):
         r = server.run_code("x = 1\nraise ValueError('boom')\n", "")
         self.assertNotEqual(r["exit_code"], 0)

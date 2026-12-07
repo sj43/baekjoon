@@ -38,7 +38,18 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-STARTER_CODE = "import sys\ninput = sys.stdin.readline\n\n"
+STARTER_CODE = (
+    "import sys\n"
+    "\n"
+    "\n"
+    "def main():\n"
+    "    read = sys.stdin.readline\n"
+    "    write = sys.stdout.write\n"
+    "    \n"
+    "\n"
+    "\n"
+    "main()\n"
+)
 SCRIPT_NAME = "solution.py"
 MAX_BODY = 2 * 1024 * 1024
 

@@ -2,7 +2,7 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const STARTER = "import sys\ninput = sys.stdin.readline\n\n";
+  const STARTER = "import sys\n\n\ndef main():\n    read = sys.stdin.readline\n    write = sys.stdout.write\n    \n\n\nmain()\n";
   const LS_LAST = "boj-editor:last-problem";
   const LS_PANEL = "boj-editor:panel-height";
   const lsInputKey = (n) => `boj-editor:stdin:${n || "scratch"}`;
@@ -104,6 +104,7 @@
         onChange: (fn) => cm.on("change", fn),
         focus: () => cm.focus(),
         refresh: () => cm.refresh(),
+        setCursor: (line, ch) => cm.setCursor({ line, ch }),
         // Rewrite indentation tabs in place (one undo step); returns the number of lines changed.
         detabIndent: () => {
           let fixed = 0;
@@ -134,6 +135,11 @@
       onChange: (fn) => textarea.addEventListener("input", fn),
       focus: () => textarea.focus(),
       refresh: () => {},
+      setCursor: (line, ch) => {
+        const lines = textarea.value.split("\n");
+        const pos = lines.slice(0, line).reduce((n, l) => n + l.length + 1, 0) + ch;
+        textarea.setSelectionRange(pos, pos);
+      },
       detabIndent: () => {
         const r = detabText(textarea.value);
         if (r.lines) {
@@ -407,7 +413,15 @@
     if (notes.length) notify(notes.join(" "));
     updateSaveState();
     editor.focus();
+    if (!sol.exists && !restored) cursorToTemplateBody();
     loadSamples(n);
+  }
+
+  // Put the cursor on the blank indented line inside main() of the starter template.
+  function cursorToTemplateBody() {
+    const lines = editor.get().split("\n");
+    const i = lines.findIndex((l) => /^[ \t]+$/.test(l));
+    if (i >= 0) editor.setCursor(i, lines[i].length);
   }
 
   async function save() {
@@ -537,6 +551,7 @@
 
   // ---------------------------------------------------------------- wiring
   editor.set(STARTER);
+  cursorToTemplateBody();
   editor.onChange(() => { updateSaveState(); persistDraft(); });
   $("problem-form").addEventListener("submit", (e) => { e.preventDefault(); loadProblem($("problem").value); });
   $("run").addEventListener("click", runCustom);

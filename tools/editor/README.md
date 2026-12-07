@@ -26,8 +26,9 @@ Open <http://127.0.0.1:8765/>. You can open a problem directly with `http://127.
 
 ## Use
 
-- Enter a problem number and press **불러오기**. It opens `<root>/<n>.py` if the file exists, or a
-  starter template if it doesn't. It also fetches the problem title, limits, and sample I/O from acmicpc.net.
+- Enter a problem number and press **불러오기**. It opens `<root>/<n>.py` if the file exists. Otherwise it
+  starts from a template with a `main()` function that defines `read = sys.stdin.readline` and
+  `write = sys.stdout.write`, with the cursor inside `main()`. It also fetches the problem title, limits, and sample I/O from acmicpc.net.
 - **▶ 실행** (`Ctrl+Enter`) runs the code with the text in the **입력** box as stdin. The page shows
   stdout, stderr or traceback, the exit code, and elapsed time.
 - **✓ 채점** (`Ctrl+Shift+Enter`) runs every sample and compares output the way BOJ does, ignoring
