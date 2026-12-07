@@ -70,6 +70,10 @@ button.small { padding: 2px 8px; font-size: 12px; }
 .CodeMirror { background: var(--bg) !important; }
 .CodeMirror-gutters { background: var(--bg) !important; border-right: 1px solid var(--border) !important; }
 .CodeMirror-activeline-background { background: rgba(110, 118, 129, .12) !important; }
+/* Make literal tab characters impossible to miss (they cause TabError in Python). */
+.cm-tab { position: relative; background: rgba(210, 153, 34, .22); border-radius: 2px; }
+.cm-tab::before { content: "→"; position: absolute; left: 1px; top: 0; color: rgba(227, 179, 65, .9); font-size: 11px; pointer-events: none; }
+.notice { color: var(--warn); font-weight: 600; }
 
 #splitter { height: 6px; flex: none; cursor: row-resize; background: var(--bg2); border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
 #splitter:hover, #splitter.dragging { background: var(--accent); }

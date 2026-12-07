@@ -6,6 +6,8 @@
   const LS_LAST = "boj-editor:last-problem";
   const LS_PANEL = "boj-editor:panel-height";
   const lsInputKey = (n) => `boj-editor:stdin:${n || "scratch"}`;
+  const lsDraftKey = (n) => `boj-editor:draft:${n}`;
+  const TAB_WIDTH = 4;
 
   const state = {
     problem: "",       // currently loaded problem number ("" = scratch buffer)
@@ -13,6 +15,37 @@
     samples: [],
     busy: false,
   };
+
+  // ---------------------------------------------------------------- indentation tabs
+  // Expand tabs in a run of leading whitespace that starts at visual column `col`.
+  function expandIndent(ws, col = 0) {
+    let out = "";
+    for (const ch of ws) {
+      if (ch === "\t") {
+        const n = TAB_WIDTH - (col % TAB_WIDTH);
+        out += " ".repeat(n);
+        col += n;
+      } else {
+        out += ch;
+        col += 1;
+      }
+    }
+    return out;
+  }
+
+  const leadingWs = (line) => /^[ \t]*/.exec(line)[0];
+
+  // Replace tabs in each line's indentation only; everything after it is untouched.
+  function detabText(text) {
+    let lines = 0;
+    const out = text.split("\n").map((line) => {
+      const ws = leadingWs(line);
+      if (!ws.includes("\t")) return line;
+      lines += 1;
+      return expandIndent(ws) + line.slice(ws.length);
+    }).join("\n");
+    return { text: out, lines };
+  }
 
   // ---------------------------------------------------------------- editor
   const editor = createEditor($("code"));
@@ -23,8 +56,8 @@
         mode: "python",
         theme: "material-darker",
         lineNumbers: true,
-        indentUnit: 4,
-        tabSize: 4,
+        indentUnit: TAB_WIDTH,
+        tabSize: TAB_WIDTH,
         indentWithTabs: false,
         smartIndent: true,
         matchBrackets: true,
@@ -44,12 +77,46 @@
           "Cmd-S": () => save(),
         },
       });
+      // Pasted/dropped text: convert indentation tabs before they reach the buffer.
+      cm.on("beforeChange", (c, change) => {
+        if ((change.origin !== "paste" && change.origin !== "drop") || !change.update) return;
+        const prefix = c.getLine(change.from.line).slice(0, change.from.ch);
+        let fixed = 0;
+        const lines = change.text.map((line, i) => {
+          let col = 0;
+          if (i === 0) {
+            if (!/^[ \t]*$/.test(prefix)) return line;
+            col = CodeMirror.countColumn(prefix, null, TAB_WIDTH);
+          }
+          const ws = leadingWs(line);
+          if (!ws.includes("\t")) return line;
+          fixed += 1;
+          return expandIndent(ws, col) + line.slice(ws.length);
+        });
+        if (fixed) {
+          change.update(null, null, lines);
+          notify(`붙여넣은 코드의 들여쓰기 탭 ${fixed}줄을 공백 ${TAB_WIDTH}칸으로 바꿨습니다.`);
+        }
+      });
       return {
         get: () => cm.getValue(),
         set: (v) => { cm.setValue(v); cm.clearHistory(); cm.setCursor(cm.lineCount(), 0); },
         onChange: (fn) => cm.on("change", fn),
         focus: () => cm.focus(),
         refresh: () => cm.refresh(),
+        // Rewrite indentation tabs in place (one undo step); returns the number of lines changed.
+        detabIndent: () => {
+          let fixed = 0;
+          cm.operation(() => {
+            for (let i = 0; i < cm.lineCount(); i++) {
+              const ws = leadingWs(cm.getLine(i));
+              if (!ws.includes("\t")) continue;
+              cm.replaceRange(expandIndent(ws), { line: i, ch: 0 }, { line: i, ch: ws.length }, "+detab");
+              fixed += 1;
+            }
+          });
+          return fixed;
+        },
       };
     }
     // Fallback when the CDN is unreachable: a plain textarea with 4-space tabs.
@@ -67,6 +134,16 @@
       onChange: (fn) => textarea.addEventListener("input", fn),
       focus: () => textarea.focus(),
       refresh: () => {},
+      detabIndent: () => {
+        const r = detabText(textarea.value);
+        if (r.lines) {
+          const pos = textarea.selectionStart;
+          textarea.value = r.text;
+          textarea.setSelectionRange(Math.min(pos, r.text.length), Math.min(pos, r.text.length));
+          textarea.dispatchEvent(new Event("input"));
+        }
+        return r.lines;
+      },
     };
   }
 
@@ -131,6 +208,32 @@
 
   function chip(text, kind) { return el("span", { class: `chip ${kind || ""}`, text }); }
 
+  let noticeTimer = 0;
+  function notify(message) {
+    const n = $("notice");
+    n.textContent = message;
+    n.hidden = false;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => { n.hidden = true; }, 5000);
+  }
+
+  // Called before Run/Judge/Save so hidden tabs can never cause a TabError.
+  function fixIndentTabs(action) {
+    const fixed = editor.detabIndent();
+    if (fixed) notify(`${action} 전에 들여쓰기 탭 ${fixed}줄을 공백 ${TAB_WIDTH}칸으로 바꿨습니다.`);
+  }
+
+  // Unsaved edits survive a page reload.
+  let draftTimer = 0;
+  function persistDraft() {
+    clearTimeout(draftTimer);
+    draftTimer = setTimeout(() => {
+      if (!state.problem) return;
+      if (isDirty()) localStorage.setItem(lsDraftKey(state.problem), editor.get());
+      else localStorage.removeItem(lsDraftKey(state.problem));
+    }, 300);
+  }
+
   function resultChips(r) {
     const chips = [];
     if (r.timed_out) chips.push(chip(`시간 초과 (${r.timeout_sec}s)`, "bad"));
@@ -143,6 +246,7 @@
   // ---------------------------------------------------------------- run
   async function runCustom() {
     if (state.busy) return;
+    fixIndentTabs("실행");
     switchTab("io");
     setBusy(true, "실행 중…");
     $("stdout").textContent = "";
@@ -162,6 +266,7 @@
 
   async function runJudge() {
     if (state.busy || !state.problem || !state.samples.length) return;
+    fixIndentTabs("채점");
     switchTab("samples");
     setBusy(true, "채점 중…");
     renderSamples();
@@ -263,9 +368,12 @@
       return;
     }
     if (n === state.problem && !isDirty()) { loadSamples(n); return; }
-    if (isDirty() && !confirm("저장하지 않은 변경 사항이 있습니다. 버리고 다른 문제를 열까요?")) {
-      $("problem").value = state.problem;
-      return;
+    if (isDirty()) {
+      if (!confirm("저장하지 않은 변경 사항이 있습니다. 버리고 다른 문제를 열까요?")) {
+        $("problem").value = state.problem;
+        return;
+      }
+      if (state.problem) localStorage.removeItem(lsDraftKey(state.problem));
     }
     let sol;
     try {
@@ -274,10 +382,13 @@
       alert(`불러오기 실패: ${e.message}`);
       return;
     }
+    const draft = localStorage.getItem(lsDraftKey(n));
+    const restored = draft !== null && draft !== sol.code;
+    const converted = detabText(restored ? draft : sol.code);
     state.problem = n;
     state.fileExists = sol.exists;
     state.savedCode = sol.code;
-    editor.set(sol.code);
+    editor.set(converted.text);
     localStorage.setItem(LS_LAST, n);
     $("problem").value = n;
     $("save").disabled = false;
@@ -290,6 +401,10 @@
     $("stdout").textContent = "";
     $("stderr-wrap").hidden = true;
     setRunStatus(sol.exists ? chip(`${n}.py 열림`) : chip(`새 파일 ${n}.py`, "warn"));
+    const notes = [];
+    if (restored) notes.push("저장하지 않은 초안을 복원했습니다.");
+    if (converted.lines) notes.push(`들여쓰기 탭 ${converted.lines}줄을 공백 ${TAB_WIDTH}칸으로 바꿨습니다 (저장 시 반영).`);
+    if (notes.length) notify(notes.join(" "));
     updateSaveState();
     editor.focus();
     loadSamples(n);
@@ -300,11 +415,13 @@
       alert("먼저 문제 번호를 불러오세요. 저장 위치: <문제번호>.py");
       return;
     }
+    fixIndentTabs("저장");
     const code = editor.get();
     try {
       await api(`/api/solution/${state.problem}`, { code });
       state.savedCode = code;
       state.fileExists = true;
+      localStorage.removeItem(lsDraftKey(state.problem));
       updateSaveState();
       setRunStatus(chip(`${state.problem}.py 저장됨`, "ok"));
     } catch (e) {
@@ -342,7 +459,7 @@
 
   // ---------------------------------------------------------------- wiring
   editor.set(STARTER);
-  editor.onChange(updateSaveState);
+  editor.onChange(() => { updateSaveState(); persistDraft(); });
   $("problem-form").addEventListener("submit", (e) => { e.preventDefault(); loadProblem($("problem").value); });
   $("run").addEventListener("click", runCustom);
   $("judge").addEventListener("click", runJudge);
@@ -359,9 +476,8 @@
       e.shiftKey ? runJudge() : runCustom();
     }
   });
-  window.addEventListener("beforeunload", (e) => {
-    if (state.problem && isDirty()) { e.preventDefault(); e.returnValue = ""; }
-  });
+  // No beforeunload prompt: unsaved edits are restored from the localStorage draft,
+  // and the prompt can freeze embedded browser panels.
   initSplitter();
   updateSaveState();
 

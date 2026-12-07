@@ -36,6 +36,10 @@ Open <http://127.0.0.1:8765/>. You can open a problem directly with `http://127.
 - **저장** (`Ctrl+S`) writes `<root>/<n>.py`. The page warns before you switch problems or close
   the tab with unsaved changes.
 - Tab inserts 4 spaces, and `Ctrl+/` toggles comments. Drag the bar above the tabs to resize the panel.
+- Literal tab characters show as a highlighted `→`. Tabs in indentation are converted to 4 spaces when you
+  paste or open a file, and again before Run/Judge/Save, so mixed tabs and spaces never cause a `TabError`.
+  Tabs after the indentation, such as tabs inside strings, are left unchanged.
+- Unsaved edits are kept as a draft in the browser, so reloading the page doesn't lose them.
 
 Runs use a temporary directory, UTF-8 I/O, a time limit, and an output limit (2 MB stdout, 256 KB stderr).
 The server only accepts requests from local pages.
