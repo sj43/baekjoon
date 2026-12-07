@@ -1,0 +1,86 @@
+# Baekjoon 풀이
+
+[백준 온라인 저지](https://www.acmicpc.net/) 문제를 직접 풀며 알고리즘을 연습하는 저장소입니다.
+앞으로의 풀이는 **Python 3**로 작성하고, 예전 풀이는 C++로 되어 있습니다.
+풀이 파일은 저장소 루트에 `<문제 번호>.py` / `<문제 번호>.cpp` 이름으로 있습니다.
+
+## 에디터 실행
+
+Python 3 코드 에디터·실행기([tools/editor](tools/editor/README.md))로 문제를 풉니다.
+
+```powershell
+python tools\editor\server.py --port 8765
+```
+
+브라우저에서 <http://127.0.0.1:8765/>를 엽니다. 풀이는 기본적으로 저장소 루트에 `<문제 번호>.py`로 저장됩니다.
+
+- 문제 번호를 불러오면 acmicpc.net의 예제 입출력을 가져오고, **✓ 채점**으로 예제를 한 번에 채점합니다.
+- **커밋 & 푸시** 버튼은 현재 코드를 저장하고 `git pull --ff-only` → 아래 문제 목록 갱신 →
+  커밋하지 않은 풀이 파일과 README.md만 커밋 → `git push origin HEAD:main`을 실행합니다.
+
+## 푼 문제
+
+아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
+
+<!-- problems:start -->
+총 56문제
+
+| 번호 | 제목 | 언어 | 풀이 |
+|---:|---|---|---|
+| [1012](https://www.acmicpc.net/problem/1012) | 유기농 배추 | Python 3 | [1012.py](1012.py) |
+| [1074](https://www.acmicpc.net/problem/1074) | Z | C++ | [1074.cpp](1074.cpp) |
+| [1149](https://www.acmicpc.net/problem/1149) | RGB거리 | C++ | [1149.cpp](1149.cpp) |
+| [1234](https://www.acmicpc.net/problem/1234) | 크리스마스 트리 | C++ | [1234.cpp](1234.cpp) |
+| [1260](https://www.acmicpc.net/problem/1260) | DFS와 BFS | C++ | [1260.cpp](1260.cpp) |
+| [1351](https://www.acmicpc.net/problem/1351) | 무한 수열 | C++ | [1351.cpp](1351.cpp) |
+| [1476](https://www.acmicpc.net/problem/1476) | 날짜 계산 | C++ | [1476.cpp](1476.cpp) |
+| [1514](https://www.acmicpc.net/problem/1514) | 자물쇠 | C++ | [1514.cpp](1514.cpp) |
+| [1654](https://www.acmicpc.net/problem/1654) | 랜선 자르기 | C++ | [1654.cpp](1654.cpp) |
+| [1697](https://www.acmicpc.net/problem/1697) | 숨바꼭질 | C++ | [1697.cpp](1697.cpp) |
+| [1912](https://www.acmicpc.net/problem/1912) | 연속합 | C++ | [1912.cpp](1912.cpp) |
+| [1920](https://www.acmicpc.net/problem/1920) | 수 찾기 | C++ | [1920.cpp](1920.cpp) |
+| [1927](https://www.acmicpc.net/problem/1927) | 최소 힙 | Python 3 | [1927.py](1927.py) |
+| [1932](https://www.acmicpc.net/problem/1932) | 정수 삼각형 | C++ | [1932.cpp](1932.cpp) |
+| [1937](https://www.acmicpc.net/problem/1937) | 욕심쟁이 판다 | C++ | [1937.cpp](1937.cpp) |
+| [1983](https://www.acmicpc.net/problem/1983) | 숫자 박스 | C++ | [1983.cpp](1983.cpp) |
+| [2156](https://www.acmicpc.net/problem/2156) | 포도주 시식 | C++ | [2156.cpp](2156.cpp) |
+| [2163](https://www.acmicpc.net/problem/2163) | 초콜릿 자르기 | C++ | [2163.cpp](2163.cpp) |
+| [2178](https://www.acmicpc.net/problem/2178) | 미로 탐색 | C++ | [2178.cpp](2178.cpp) |
+| [2193](https://www.acmicpc.net/problem/2193) | 이친수 | C++ | [2193.cpp](2193.cpp) |
+| [2216](https://www.acmicpc.net/problem/2216) | 문자열과 점수 | C++ | [2216.cpp](2216.cpp) |
+| [2229](https://www.acmicpc.net/problem/2229) | 조 짜기 | C++ | [2229.cpp](2229.cpp) |
+| [2293](https://www.acmicpc.net/problem/2293) | 동전 1 | C++ | [2293.cpp](2293.cpp) |
+| [2300](https://www.acmicpc.net/problem/2300) | 기지국 | C++ | [2300.cpp](2300.cpp) |
+| [2302](https://www.acmicpc.net/problem/2302) | 극장 좌석 | C++ | [2302.cpp](2302.cpp) |
+| [2309](https://www.acmicpc.net/problem/2309) | 일곱 난쟁이 | C++ | [2309.cpp](2309.cpp) |
+| [2512](https://www.acmicpc.net/problem/2512) | 예산 | C++ | [2512.cpp](2512.cpp) |
+| [2557](https://www.acmicpc.net/problem/2557) | Hello World | C++ | [2557.cpp](2557.cpp) |
+| [2579](https://www.acmicpc.net/problem/2579) | 계단 오르기 | C++ | [2579.cpp](2579.cpp) |
+| [2667](https://www.acmicpc.net/problem/2667) | 단지번호붙이기 | C++ | [2667.cpp](2667.cpp) |
+| [2805](https://www.acmicpc.net/problem/2805) | 나무 자르기 | C++ | [2805.cpp](2805.cpp) |
+| [2869](https://www.acmicpc.net/problem/2869) | 달팽이는 올라가고 싶다 | C++ | [2869.cpp](2869.cpp) |
+| [5557](https://www.acmicpc.net/problem/5557) | 1학년 | C++ | [5557.cpp](5557.cpp) |
+| [7576](https://www.acmicpc.net/problem/7576) | 토마토 | C++ | [7576.cpp](7576.cpp) |
+| [9095](https://www.acmicpc.net/problem/9095) | 1, 2, 3 더하기 | C++ | [9095.cpp](9095.cpp) |
+| [9184](https://www.acmicpc.net/problem/9184) | 신나는 함수 실행 | C++ | [9184.cpp](9184.cpp) |
+| [9465](https://www.acmicpc.net/problem/9465) | 스티커 | C++ | [9465.cpp](9465.cpp) |
+| [10815](https://www.acmicpc.net/problem/10815) | 숫자 카드 | C++ | [10815.cpp](10815.cpp) |
+| [10816](https://www.acmicpc.net/problem/10816) | 숫자 카드 2 | C++ | [10816.cpp](10816.cpp) |
+| [10828](https://www.acmicpc.net/problem/10828) | 스택 | C++ | [10828.cpp](10828.cpp) |
+| [10844](https://www.acmicpc.net/problem/10844) | 쉬운 계단 수 | C++ | [10844.cpp](10844.cpp) |
+| [11052](https://www.acmicpc.net/problem/11052) | 카드 구매하기 | C++ | [11052.cpp](11052.cpp) |
+| [11053](https://www.acmicpc.net/problem/11053) | 가장 긴 증가하는 부분 수열 | C++ | [11053.cpp](11053.cpp) |
+| [11517](https://www.acmicpc.net/problem/11517) | Positive Con Sequences | Python 3 | [11517.py](11517.py) |
+| [11717](https://www.acmicpc.net/problem/11717) | Wall Making Game | C++ | [11717.cpp](11717.cpp) |
+| [11726](https://www.acmicpc.net/problem/11726) | 2×n 타일링 | C++ | [11726.cpp](11726.cpp) |
+| [14500](https://www.acmicpc.net/problem/14500) | 테트로미노 | C++ | [14500.cpp](14500.cpp) |
+| [14746](https://www.acmicpc.net/problem/14746) | Closest Pair | C++ | [14746.cpp](14746.cpp) |
+| [14753](https://www.acmicpc.net/problem/14753) | MultiMax | C++ | [14753.cpp](14753.cpp) |
+| [14754](https://www.acmicpc.net/problem/14754) | Pizza Boxes | C++ | [14754.cpp](14754.cpp) |
+| [14953](https://www.acmicpc.net/problem/14953) | Game Map | C++ | [14953.cpp](14953.cpp) |
+| [14954](https://www.acmicpc.net/problem/14954) | Happy Number | C++ | [14954.cpp](14954.cpp) |
+| [14961](https://www.acmicpc.net/problem/14961) | Untangling Chain | C++ | [14961.cpp](14961.cpp) |
+| [16360](https://www.acmicpc.net/problem/16360) | Go Latin | C++ | [16360.cpp](16360.cpp) |
+| [16503](https://www.acmicpc.net/problem/16503) | 괄호 없는 사칙연산 | C++ | [16503.cpp](16503.cpp) |
+| [16504](https://www.acmicpc.net/problem/16504) | 종이접기 | C++ | [16504.cpp](16504.cpp) |
+<!-- problems:end -->

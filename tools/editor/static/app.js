@@ -424,8 +424,86 @@
       localStorage.removeItem(lsDraftKey(state.problem));
       updateSaveState();
       setRunStatus(chip(`${state.problem}.py 저장됨`, "ok"));
+      return true;
     } catch (e) {
       setRunStatus(chip(`저장 실패: ${e.message}`, "bad"));
+      return false;
+    }
+  }
+
+  // ---------------------------------------------------------------- commit & push
+  const gitDialog = $("git-dialog");
+
+  // In-page dialog (window.confirm can freeze embedded browser panels).
+  function showGitDialog(title, body, confirmLabel) {
+    $("git-title").textContent = title;
+    $("git-body").replaceChildren(...body);
+    $("git-confirm").hidden = !confirmLabel;
+    if (confirmLabel) $("git-confirm").textContent = confirmLabel;
+    $("git-cancel").hidden = false;
+    $("git-cancel").textContent = confirmLabel ? "취소" : "닫기";
+    if (!gitDialog.open) gitDialog.showModal();
+    return new Promise((resolve) => {
+      const done = (value) => {
+        $("git-confirm").onclick = $("git-cancel").onclick = gitDialog.oncancel = null;
+        resolve(value);
+      };
+      $("git-confirm").onclick = () => done(true);
+      $("git-cancel").onclick = () => { gitDialog.close(); done(false); };
+      gitDialog.oncancel = () => done(false);
+    });
+  }
+
+  function showGitBusy(text) {
+    $("git-title").textContent = "커밋 & 푸시 진행 중…";
+    $("git-body").replaceChildren(el("p", { class: "muted", text }));
+    $("git-confirm").hidden = true;
+    $("git-cancel").hidden = true;
+    gitDialog.oncancel = (e) => e.preventDefault();
+  }
+
+  function gitLog(log) {
+    if (!log || !log.length) return null;
+    const text = log.map((l) => `$ ${l.cmd}${l.code ? `  (exit ${l.code})` : ""}\n${l.output}`.trim()).join("\n\n");
+    return el("details", {}, el("summary", { text: "git 실행 로그" }), el("pre", { text }));
+  }
+
+  async function publish() {
+    if (state.busy) return;
+    if (state.problem && isDirty() && !(await save())) return;
+    let st;
+    try { st = await api("/api/git/status"); } catch (e) { st = { ok: false, error: e.message }; }
+    if (!st.ok) {
+      await showGitDialog("커밋 & 푸시를 할 수 없습니다", [el("p", { class: "bad", text: st.error }), gitLog(st.log)]);
+      return;
+    }
+    const body = st.files.length
+      ? [el("p", { text: `커밋할 풀이 파일 ${st.files.length}개:` }), el("ul", {}, ...st.files.map((f) => el("li", { text: f })))]
+      : [el("p", { class: "muted", text: "새로 커밋할 풀이 파일이 없습니다. README 문제 목록만 확인합니다." })];
+    body.push(
+      el("p", { text: "+ README.md (문제 목록 갱신, 바뀐 경우)" }),
+      el("p", { class: "muted", text: `git pull --ff-only → README 갱신 → git commit → git push origin HEAD:main (현재 브랜치: ${st.branch})` }));
+    if (!(await showGitDialog("커밋 & 푸시", body, "커밋 & 푸시"))) return;
+
+    showGitBusy("git pull, README 갱신(문제 제목 가져오기), commit, push를 실행하고 있습니다. 처음에는 시간이 조금 걸릴 수 있습니다.");
+    let r;
+    try { r = await api("/api/git/publish", { files: st.files }); } catch (e) { r = { ok: false, error: e.message }; }
+    if (r.ok && r.nothing) {
+      await showGitDialog("커밋 & 푸시", [el("p", { class: "ok", text: "커밋할 변경 사항이 없습니다. 이미 최신 상태입니다." }), gitLog(r.log)]);
+    } else if (r.ok) {
+      setRunStatus(chip(`푸시 완료 ${r.sha.slice(0, 7)}`, "ok"));
+      await showGitDialog("커밋 & 푸시 완료", [
+        el("p", { class: "ok", text: `푸시 완료: ${r.sha.slice(0, 7)}${r.message ? ` "${r.message}"` : ""}` }),
+        r.files.length ? el("ul", {}, ...r.files.map((f) => el("li", { text: f }))) : null,
+        gitLog(r.log),
+      ]);
+    } else {
+      setRunStatus(chip("커밋 & 푸시 실패", "bad"));
+      await showGitDialog("커밋 & 푸시 실패", [
+        el("p", { class: "bad", text: r.error }),
+        el("p", { class: "muted", text: "아무것도 강제로 덮어쓰거나 버리지 않았습니다. 로그를 확인한 뒤 다시 시도하세요." }),
+        gitLog(r.log),
+      ]);
     }
   }
 
@@ -464,6 +542,7 @@
   $("run").addEventListener("click", runCustom);
   $("judge").addEventListener("click", runJudge);
   $("save").addEventListener("click", save);
+  $("publish").addEventListener("click", publish);
   $("refresh-samples").addEventListener("click", () => state.problem && loadSamples(state.problem, true));
   $("stdin").addEventListener("input", persistInput);
   document.querySelectorAll(".tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));

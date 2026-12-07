@@ -25,6 +25,8 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import gitops
+
 HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = HERE.parent.parent
 DEFAULT_CACHE = HERE / ".cache"
@@ -335,6 +337,14 @@ def get_problem(number, refresh=False, fetch=None):
     return info
 
 
+def title_for(number):
+    """Problem title for README generation ('' when unavailable)."""
+    info = get_problem(number)
+    if not info.get("cached"):
+        time.sleep(0.3)  # be gentle with acmicpc.net when filling the cache
+    return info.get("title", "")
+
+
 # --------------------------------------------------------------------------
 # Solution files
 # --------------------------------------------------------------------------
@@ -376,6 +386,7 @@ def save_solution(number, code):
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
+PUBLISH_LOCK = threading.Lock()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -437,6 +448,8 @@ class Handler(BaseHTTPRequestHandler):
                 "python_version": CONFIG.get("python_version", platform.python_version()),
                 "timeout": CONFIG["timeout"],
             })
+        if path == "/api/git/status":
+            return self._json(gitops.status(CONFIG["root"]))
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
             try:
@@ -465,6 +478,18 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError) as e:
             return self._error(HTTPStatus.BAD_REQUEST, f"bad request: {e}")
         path = self.path.partition("?")[0]
+
+        if path == "/api/git/publish":
+            files = data.get("files")
+            if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+                return self._error(HTTPStatus.BAD_REQUEST, "files must be a list of names")
+            if not PUBLISH_LOCK.acquire(blocking=False):
+                return self._error(HTTPStatus.CONFLICT, "이미 커밋 & 푸시가 진행 중입니다.")
+            try:
+                return self._json(gitops.publish(CONFIG["root"], files, title_for))
+            finally:
+                PUBLISH_LOCK.release()
+
         code = data.get("code")
         if not isinstance(code, str):
             return self._error(HTTPStatus.BAD_REQUEST, "missing code")

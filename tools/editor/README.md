@@ -40,6 +40,12 @@ Open <http://127.0.0.1:8765/>. You can open a problem directly with `http://127.
   paste or open a file, and again before Run/Judge/Save, so mixed tabs and spaces never cause a `TabError`.
   Tabs after the indentation, such as tabs inside strings, are left unchanged.
 - Unsaved edits are kept as a draft in the browser, so reloading the page doesn't lose them.
+- **커밋 & 푸시** saves the current code and lists the files it will commit, then asks you to confirm.
+  It then runs `git pull --ff-only origin main` and regenerates the problem table in the root `README.md`
+  with `readme.py`. It commits only the uncommitted root-level `<n>.py` / `<n>.cpp` files you confirmed
+  plus `README.md`, with a message like `solve 2751, 3052`, and runs `git push origin HEAD:main`.
+  Nothing is forced, reset, or stashed. The `--root` folder must be the top of a git repo on `main`.
+- To regenerate the README table by hand: `python tools\editor\readme.py`.
 
 Runs use a temporary directory, UTF-8 I/O, a time limit, and an output limit (2 MB stdout, 256 KB stderr).
 The server only accepts requests from local pages.

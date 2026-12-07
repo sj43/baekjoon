@@ -21,6 +21,7 @@
         <button id="run" class="primary" title="입력으로 실행 (Ctrl+Enter)">▶ 실행</button>
         <button id="judge" title="예제 전체 채점 (Ctrl+Shift+Enter)" disabled>✓ 채점</button>
         <button id="save" title="저장 (Ctrl+S)" disabled>저장</button>
+        <button id="publish" title="저장 후 풀이 파일과 README를 커밋하고 GitHub에 푸시">커밋 &amp; 푸시</button>
       </div>
     </div>
     <div class="row meta">
@@ -65,6 +66,15 @@
   </main>
 
   <footer class="footer muted" id="footer"></footer>
+
+  <dialog id="git-dialog" class="git-dialog">
+    <h3 id="git-title">커밋 &amp; 푸시</h3>
+    <div id="git-body"></div>
+    <div class="dialog-actions">
+      <button id="git-cancel" type="button">취소</button>
+      <button id="git-confirm" type="button" class="primary">커밋 &amp; 푸시</button>
+    </div>
+  </dialog>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>

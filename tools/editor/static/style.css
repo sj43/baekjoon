@@ -121,3 +121,16 @@ pre.err { color: #ffa198; }
 .diff-line { background: rgba(248,81,73,.18); }
 
 .footer { padding: 2px 8px; font-size: 11px; border-top: 1px solid var(--border); background: var(--bg2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.git-dialog {
+  width: min(520px, calc(100vw - 24px)); max-height: calc(100vh - 40px); overflow: auto;
+  background: var(--bg2); color: var(--fg); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px;
+}
+.git-dialog::backdrop { background: rgba(1, 4, 9, .6); }
+.git-dialog h3 { margin: 0 0 8px; font-size: 15px; }
+.git-dialog ul { margin: 4px 0 8px; padding-left: 20px; font-family: var(--mono); }
+.git-dialog p { margin: 6px 0; }
+.git-dialog pre { margin: 4px 0; padding: 6px; max-height: 220px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; white-space: pre-wrap; word-break: break-all; font-family: var(--mono); font-size: 12px; }
+.git-dialog .ok { color: var(--ok); font-weight: 600; }
+.git-dialog .bad { color: var(--bad); font-weight: 600; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }
