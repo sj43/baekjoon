@@ -1,0 +1,155 @@
+import json
+import shutil
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import server  # noqa: E402
+
+PAGE = """<html><body>
+<span id="problem_title">Echo &amp; Test</span>
+<table id="problem-info"><thead><tr><th>시간 제한</th><th>메모리 제한</th></tr></thead>
+<tbody><tr><td>1 초 </td><td>256 MB</td><td>5</td></tr></tbody></table>
+<pre class="sampledata" id="sample-input-1">a b\r\n</pre>
+<pre class="sampledata" id="sample-output-1">a b\r\n</pre>
+<pre class="sampledata" id="sample-input-2">x&lt;y\n</pre>
+<pre class="sampledata" id="sample-output-2">x&lt;y</pre>
+</body></html>"""
+
+ECHO = "import sys\nsys.stdout.write(sys.stdin.read())\n"
+
+
+class RunTests(unittest.TestCase):
+    def test_stdin_stdout_and_unicode(self):
+        r = server.run_code(ECHO + "print('한글')\n", "1 2\n")
+        self.assertEqual(r["exit_code"], 0)
+        self.assertEqual(r["stdout"], "1 2\n한글\n")
+        self.assertFalse(r["timed_out"])
+
+    def test_traceback_hides_temp_path(self):
+        r = server.run_code("x = 1\nraise ValueError('boom')\n", "")
+        self.assertNotEqual(r["exit_code"], 0)
+        self.assertIn('File "solution.py", line 2', r["stderr"])
+        self.assertIn("ValueError: boom", r["stderr"])
+
+    def test_timeout_kills_process(self):
+        r = server.run_code("while True:\n    pass\n", "", timeout=1)
+        self.assertTrue(r["timed_out"])
+        self.assertLess(r["elapsed_ms"], 5000)
+
+    def test_output_limit(self):
+        old = server.CONFIG["stdout_limit"]
+        server.CONFIG["stdout_limit"] = 1000
+        try:
+            r = server.run_code("while True:\n    print('x' * 100)\n", "", timeout=5)
+        finally:
+            server.CONFIG["stdout_limit"] = old
+        self.assertTrue(r["output_exceeded"])
+        self.assertFalse(r["timed_out"])
+        self.assertLessEqual(len(r["stdout"]), 1000)
+
+
+class JudgeTests(unittest.TestCase):
+    def test_boj_style_comparison(self):
+        self.assertTrue(server.outputs_match("1 2  \n3\n\n\n", "1 2\n3"))
+        self.assertTrue(server.outputs_match("a\r\nb\r\n", "a\nb\n"))
+        self.assertFalse(server.outputs_match("1\n2\n", "1\n\n2\n"))
+        self.assertFalse(server.outputs_match(" 1\n", "1\n"))
+
+    def test_verdicts(self):
+        samples = [{"input": "a\n", "output": "a\n"}, {"input": "a\n", "output": "b\n"}]
+        self.assertEqual([r["status"] for r in server.judge(ECHO, samples)], ["AC", "WA"])
+        self.assertEqual(server.judge("raise SystemExit(3)\n", samples[:1])[0]["status"], "RE")
+
+
+class ProblemTests(unittest.TestCase):
+    def setUp(self):
+        self.cache = tempfile.mkdtemp()
+        server.CONFIG["cache_dir"] = Path(self.cache)
+
+    def tearDown(self):
+        shutil.rmtree(self.cache, ignore_errors=True)
+
+    def test_parse_and_cache(self):
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            return PAGE
+
+        info = server.get_problem("1234", fetch=fetch)
+        self.assertEqual(info["title"], "Echo & Test")
+        self.assertEqual((info["time_limit"], info["memory_limit"]), ("1 초", "256 MB"))
+        self.assertEqual(info["samples"], [{"input": "a b\n", "output": "a b\n"}, {"input": "x<y\n", "output": "x<y"}])
+        self.assertTrue(server.get_problem("1234", fetch=fetch)["cached"])
+        self.assertEqual(calls, ["https://www.acmicpc.net/problem/1234"])
+
+    def test_fetch_failure_is_reported_not_cached(self):
+        def fetch(url):
+            raise urllib.error.URLError("offline")
+
+        info = server.get_problem("1234", fetch=fetch)
+        self.assertIn("offline", info["error"])
+        self.assertEqual(info["samples"], [])
+        self.assertFalse(any(Path(self.cache).iterdir()))
+
+
+class HttpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = tempfile.mkdtemp()
+        (Path(cls.root) / "other.txt").write_text("keep", encoding="utf-8")
+        server.CONFIG["root"] = Path(cls.root)
+        cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
+        threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        shutil.rmtree(cls.root, ignore_errors=True)
+
+    def request(self, path, body=None, headers=None):
+        h = {"Content-Type": "application/json", "X-BOJ-Editor": "1"}
+        h.update(headers or {})
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(self.base + path, data=data, headers=h)
+        try:
+            with urllib.request.urlopen(req) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_save_and_load_solution(self):
+        status, data = self.request("/api/solution/1234")
+        self.assertEqual((status, data["exists"]), (200, False))
+        self.assertEqual(data["code"], server.STARTER_CODE)
+        status, _ = self.request("/api/solution/1234", {"code": "print(1)\n"})
+        self.assertEqual(status, 200)
+        self.assertEqual((Path(self.root) / "1234.py").read_text(encoding="utf-8"), "print(1)\n")
+        self.assertEqual(self.request("/api/solution/1234")[1]["code"], "print(1)\n")
+        self.assertEqual(sorted(p.name for p in Path(self.root).iterdir()), ["1234.py", "other.txt"])
+
+    def test_rejects_invalid_number(self):
+        self.assertEqual(self.request("/api/solution/0123", {"code": ""})[0], 400)
+
+    def test_run_endpoint(self):
+        status, data = self.request("/api/run", {"code": ECHO, "input": "hi"})
+        self.assertEqual((status, data["stdout"]), (200, "hi\n"))
+
+    def test_rejects_cross_site_requests(self):
+        self.assertEqual(self.request("/api/run", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)
+        self.assertEqual(self.request("/api/run", {"code": ECHO}, {"Content-Type": "text/plain"})[0], 403)
+        self.assertEqual(self.request("/api/run", {"code": ECHO}, {"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.request("/api/config", headers={"Host": "evil.example"})[0], 403)
+
+
+if __name__ == "__main__":
+    unittest.main()

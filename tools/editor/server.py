@@ -1,0 +1,546 @@
+"""Local Python 3 code editor / runner for Baekjoon practice.
+
+Start:  python tools/editor/server.py [--root PATH] [--port 8765]
+Then open http://127.0.0.1:8765/ in a browser.
+
+Only the Python standard library is used.
+"""
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from html.parser import HTMLParser
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_ROOT = HERE.parent.parent
+DEFAULT_CACHE = HERE / ".cache"
+STATIC_DIR = HERE / "static"
+
+PROBLEM_RE = re.compile(r"^[1-9][0-9]{0,5}$")
+BOJ_URL = "https://www.acmicpc.net/problem/{}"
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
+STARTER_CODE = "import sys\ninput = sys.stdin.readline\n\n"
+SCRIPT_NAME = "solution.py"
+MAX_BODY = 2 * 1024 * 1024
+
+CONFIG = {
+    "root": DEFAULT_ROOT,
+    "cache_dir": DEFAULT_CACHE,
+    "python": sys.executable,
+    "timeout": 10.0,
+    "stdout_limit": 2 * 1024 * 1024,
+    "stderr_limit": 256 * 1024,
+}
+
+
+# --------------------------------------------------------------------------
+# Running code
+# --------------------------------------------------------------------------
+
+def _kill_tree(proc):
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+class _Sink(list):
+    overflow = False
+
+
+def _reader(stream, limit, sink, on_overflow):
+    total = 0
+    while True:
+        chunk = stream.read(65536)
+        if not chunk:
+            break
+        if total < limit:
+            sink.append(chunk[: limit - total])
+        total += len(chunk)
+        if total > limit and not sink.overflow:
+            sink.overflow = True
+            on_overflow()
+        # keep draining so the child never blocks on a full pipe
+    stream.close()
+
+
+def run_code(code, stdin_text, timeout=None):
+    """Run `code` with the configured Python 3 and return a result dict."""
+    timeout = CONFIG["timeout"] if timeout is None else timeout
+    workdir = tempfile.mkdtemp(prefix="boj-run-")
+    script = Path(workdir) / SCRIPT_NAME
+    script.write_text(code, encoding="utf-8", newline="")
+    if stdin_text and not stdin_text.endswith("\n"):
+        stdin_text += "\n"
+
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.pop("PYTHONSTARTUP", None)
+
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+
+    out, err = _Sink(), _Sink()
+    timed_out = False
+    start = time.perf_counter()
+    try:
+        proc = subprocess.Popen(
+            [CONFIG["python"], "-X", "utf8", SCRIPT_NAME],
+            cwd=workdir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            **kwargs,
+        )
+
+        def kill():
+            _kill_tree(proc)
+
+        readers = [
+            threading.Thread(target=_reader, args=(proc.stdout, CONFIG["stdout_limit"], out, kill), daemon=True),
+            threading.Thread(target=_reader, args=(proc.stderr, CONFIG["stderr_limit"], err, kill), daemon=True),
+        ]
+        for t in readers:
+            t.start()
+
+        def feed():
+            try:
+                proc.stdin.write((stdin_text or "").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc)
+            proc.wait()
+        elapsed = time.perf_counter() - start
+        for t in readers:
+            t.join(timeout=2)
+        exit_code = proc.returncode
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    def decode(sink):
+        return b"".join(sink).decode("utf-8", errors="replace").replace("\r\n", "\n")
+
+    stderr = decode(err)
+    # Show tracebacks as `File "solution.py"` instead of the temp path.
+    for prefix in {workdir + os.sep, str(Path(workdir).resolve()) + os.sep}:
+        stderr = stderr.replace(prefix, "")
+
+    return {
+        "stdout": decode(out),
+        "stderr": stderr,
+        "exit_code": exit_code,
+        "elapsed_ms": round(elapsed * 1000),
+        "timed_out": timed_out,
+        "output_exceeded": out.overflow or err.overflow,
+        "timeout_sec": timeout,
+    }
+
+
+# --------------------------------------------------------------------------
+# Judging
+# --------------------------------------------------------------------------
+
+def normalize_output(text):
+    """BOJ-style: ignore trailing spaces on each line and trailing blank lines."""
+    lines = [line.rstrip() for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def outputs_match(actual, expected):
+    return normalize_output(actual) == normalize_output(expected)
+
+
+def verdict_for(result, expected):
+    if result["timed_out"]:
+        return "TLE", "시간 초과"
+    if result["output_exceeded"]:
+        return "OLE", "출력 초과"
+    if result["exit_code"] != 0:
+        return "RE", "런타임 에러"
+    if outputs_match(result["stdout"], expected):
+        return "AC", "맞았습니다!!"
+    return "WA", "틀렸습니다"
+
+
+def judge(code, samples):
+    results = []
+    for i, sample in enumerate(samples, 1):
+        result = run_code(code, sample.get("input", ""))
+        status, label = verdict_for(result, sample.get("output", ""))
+        result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
+        results.append(result)
+    return results
+
+
+# --------------------------------------------------------------------------
+# Problem samples (acmicpc.net)
+# --------------------------------------------------------------------------
+
+class _ProblemParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.texts = {}
+        self.info_cells = []
+        self._capture = None  # [id, tag, depth, chunks]
+        self._info_depth = 0
+        self._td = None
+
+    def handle_starttag(self, tag, attrs):
+        el_id = dict(attrs).get("id") or ""
+        if self._capture is not None:
+            if tag == self._capture[1]:
+                self._capture[2] += 1
+        elif el_id == "problem_title" or el_id.startswith(("sample-input-", "sample-output-")):
+            self._capture = [el_id, tag, 1, []]
+        if el_id == "problem-info":
+            self._info_depth = 1
+        elif self._info_depth and tag == "table":
+            self._info_depth += 1
+        if self._info_depth and tag == "td":
+            self._td = []
+
+    def handle_endtag(self, tag):
+        if self._capture is not None and tag == self._capture[1]:
+            self._capture[2] -= 1
+            if self._capture[2] == 0:
+                self.texts[self._capture[0]] = "".join(self._capture[3])
+                self._capture = None
+        if self._info_depth:
+            if tag == "td" and self._td is not None:
+                self.info_cells.append(" ".join("".join(self._td).split()))
+                self._td = None
+            elif tag == "table":
+                self._info_depth -= 1
+
+    def handle_data(self, data):
+        if self._capture is not None:
+            self._capture[3].append(data)
+        if self._td is not None:
+            self._td.append(data)
+
+
+def parse_problem_html(page):
+    parser = _ProblemParser()
+    parser.feed(page)
+    parser.close()
+    texts = {k: v.replace("\r\n", "\n") for k, v in parser.texts.items()}
+    samples = []
+    i = 1
+    while f"sample-input-{i}" in texts or f"sample-output-{i}" in texts:
+        samples.append({
+            "input": texts.get(f"sample-input-{i}", ""),
+            "output": texts.get(f"sample-output-{i}", ""),
+        })
+        i += 1
+    cells = parser.info_cells
+    return {
+        "title": " ".join(texts.get("problem_title", "").split()),
+        "time_limit": cells[0] if len(cells) > 0 else "",
+        "memory_limit": cells[1] if len(cells) > 1 else "",
+        "samples": samples,
+    }
+
+
+def _fetch_html(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+    })
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        charset = resp.headers.get_content_charset() or "utf-8"
+        return resp.read().decode(charset, errors="replace")
+
+
+def get_problem(number, refresh=False, fetch=None):
+    fetch = fetch or _fetch_html
+    url = BOJ_URL.format(number)
+    cache_file = Path(CONFIG["cache_dir"]) / f"problem-{number}.json"
+    if not refresh and cache_file.is_file():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            data["cached"] = True
+            return data
+        except (OSError, ValueError):
+            pass
+    base = {"number": number, "url": url, "title": "", "samples": []}
+    try:
+        info = parse_problem_html(fetch(url))
+    except urllib.error.HTTPError as e:
+        msg = "문제를 찾을 수 없습니다." if e.code == 404 else f"acmicpc.net 응답 오류 (HTTP {e.code})"
+        return {**base, "error": msg}
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return {**base, "error": f"예제를 가져오지 못했습니다: {getattr(e, 'reason', e)}"}
+
+    info.update({"number": number, "url": url})
+    if not info["title"] and not info["samples"]:
+        info["error"] = "페이지에서 문제 정보를 찾지 못했습니다."
+        return info
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        cache_file.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
+    except OSError:
+        pass
+    info["cached"] = False
+    return info
+
+
+# --------------------------------------------------------------------------
+# Solution files
+# --------------------------------------------------------------------------
+
+def solution_path(number):
+    if not PROBLEM_RE.match(number):
+        raise ValueError("invalid problem number")
+    return Path(CONFIG["root"]) / f"{number}.py"
+
+
+def load_solution(number):
+    path = solution_path(number)
+    if not path.is_file():
+        return {"number": number, "exists": False, "code": STARTER_CODE, "path": str(path)}
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "cp949"):
+        try:
+            code = raw.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+    else:
+        code = raw.decode("utf-8", errors="replace")
+    return {"number": number, "exists": True, "code": code.replace("\r\n", "\n"), "path": str(path)}
+
+
+def save_solution(number, code):
+    path = solution_path(number)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(code, encoding="utf-8", newline="")
+    os.replace(tmp, path)
+    return {"number": number, "saved": True, "path": str(path)}
+
+
+# --------------------------------------------------------------------------
+# HTTP
+# --------------------------------------------------------------------------
+
+STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "BOJEditor/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
+
+    def _send(self, status, body, content_type):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, data, status=HTTPStatus.OK):
+        self._send(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _error(self, status, message):
+        self._json({"error": message}, status)
+
+    def _host_ok(self):
+        # Reject DNS-rebinding style requests: only local host names are served.
+        host = (self.headers.get("Host") or "").strip().lower()
+        host = re.sub(r":\d+$", "", host).strip("[]")
+        return host in ("127.0.0.1", "localhost", "::1")
+
+    def _api_post_ok(self):
+        # Requests that run code or write files must come from our own page:
+        # a JSON body plus a custom header forces a CORS preflight we never allow.
+        if self.headers.get("X-BOJ-Editor") != "1":
+            return False
+        if "application/json" not in (self.headers.get("Content-Type") or ""):
+            return False
+        origin = self.headers.get("Origin")
+        return not origin or bool(LOCAL_ORIGIN_RE.match(origin))
+
+    def _read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("request too large")
+        data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
+
+    def do_GET(self):
+        if not self._host_ok():
+            return self._error(HTTPStatus.FORBIDDEN, "forbidden host")
+        path, _, query = self.path.partition("?")
+        if path == "/":
+            path = "/index.html"
+        if path == "/api/config":
+            return self._json({
+                "root": str(CONFIG["root"]),
+                "python": CONFIG["python"],
+                "python_version": CONFIG.get("python_version", platform.python_version()),
+                "timeout": CONFIG["timeout"],
+            })
+        m = re.match(r"^/api/solution/(\d+)$", path)
+        if m:
+            try:
+                return self._json(load_solution(m.group(1)))
+            except ValueError as e:
+                return self._error(HTTPStatus.BAD_REQUEST, str(e))
+        m = re.match(r"^/api/problem/(\d+)$", path)
+        if m:
+            number = m.group(1)
+            if not PROBLEM_RE.match(number):
+                return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
+            return self._json(get_problem(number, refresh="refresh=1" in query))
+        return self._static(path)
+
+    def _static(self, path):
+        target = (STATIC_DIR / path.lstrip("/")).resolve()
+        if STATIC_DIR.resolve() not in target.parents or not target.is_file():
+            return self._error(HTTPStatus.NOT_FOUND, "not found")
+        self._send(HTTPStatus.OK, target.read_bytes(), STATIC_TYPES.get(target.suffix, "application/octet-stream"))
+
+    def do_POST(self):
+        if not self._host_ok() or not self._api_post_ok():
+            return self._error(HTTPStatus.FORBIDDEN, "forbidden")
+        try:
+            data = self._read_json()
+        except (ValueError, UnicodeDecodeError) as e:
+            return self._error(HTTPStatus.BAD_REQUEST, f"bad request: {e}")
+        path = self.path.partition("?")[0]
+        code = data.get("code")
+        if not isinstance(code, str):
+            return self._error(HTTPStatus.BAD_REQUEST, "missing code")
+
+        if path == "/api/run":
+            stdin_text = data.get("input") or ""
+            if not isinstance(stdin_text, str):
+                return self._error(HTTPStatus.BAD_REQUEST, "input must be a string")
+            return self._json(run_code(code, stdin_text))
+
+        if path == "/api/judge":
+            number = str(data.get("problem", ""))
+            if not PROBLEM_RE.match(number):
+                return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
+            problem = get_problem(number)
+            if not problem.get("samples"):
+                return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
+            results = judge(code, problem["samples"])
+            return self._json({"problem": number, "results": results,
+                               "passed": sum(r["status"] == "AC" for r in results), "total": len(results)})
+
+        m = re.match(r"^/api/solution/(\d+)$", path)
+        if m:
+            try:
+                return self._json(save_solution(m.group(1), code))
+            except ValueError as e:
+                return self._error(HTTPStatus.BAD_REQUEST, str(e))
+            except OSError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"저장 실패: {e}")
+
+        return self._error(HTTPStatus.NOT_FOUND, "not found")
+
+
+def _detect_python_version(python):
+    try:
+        out = subprocess.run([python, "-c", "import platform;print(platform.python_version())"],
+                             capture_output=True, text=True, timeout=10)
+        return out.stdout.strip() or "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Local Python 3 editor/runner for Baekjoon practice")
+    ap.add_argument("--root", default=str(DEFAULT_ROOT),
+                    help="folder where <problem>.py solutions are loaded/saved (default: repo root)")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--python", default=sys.executable, help="Python 3 interpreter used to run code")
+    ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
+    ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
+    args = ap.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        ap.error(f"--root does not exist: {root}")
+    CONFIG.update({
+        "root": root,
+        "cache_dir": Path(args.cache_dir).resolve(),
+        "python": args.python,
+        "timeout": args.timeout,
+        "python_version": _detect_python_version(args.python),
+    })
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server.daemon_threads = True
+    print(f"BOJ editor: http://{args.host}:{args.port}/", flush=True)
+    print(f"  solutions: {root}", flush=True)
+    print(f"  python:    {args.python} ({CONFIG['python_version']})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

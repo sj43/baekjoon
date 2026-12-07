@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BOJ Python3 Editor</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="row">
+      <form id="problem-form" class="problem-form" autocomplete="off">
+        <label for="problem" class="sr-only">문제 번호</label>
+        <span class="prefix">BOJ</span>
+        <input id="problem" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="문제 번호">
+        <button type="submit" title="문제 불러오기 (Enter)">불러오기</button>
+      </form>
+      <div class="actions">
+        <button id="run" class="primary" title="입력으로 실행 (Ctrl+Enter)">▶ 실행</button>
+        <button id="judge" title="예제 전체 채점 (Ctrl+Shift+Enter)" disabled>✓ 채점</button>
+        <button id="save" title="저장 (Ctrl+S)" disabled>저장</button>
+      </div>
+    </div>
+    <div class="row meta">
+      <a id="problem-link" target="_blank" rel="noopener" hidden></a>
+      <span id="problem-limits" class="muted"></span>
+      <span id="save-state" class="save-state muted"></span>
+    </div>
+  </header>
+
+  <main id="layout">
+    <section id="editor-wrap">
+      <textarea id="code" spellcheck="false"></textarea>
+    </section>
+    <div id="splitter" role="separator" aria-orientation="horizontal" title="드래그하여 크기 조절"></div>
+    <section id="panel">
+      <nav class="tabs" role="tablist">
+        <button role="tab" data-tab="io" class="active">입력 / 출력</button>
+        <button role="tab" data-tab="samples">예제 <span id="sample-count"></span></button>
+        <span id="run-status" class="run-status"></span>
+      </nav>
+
+      <div class="tab-body" data-tab-body="io">
+        <label class="field-label" for="stdin">입력 (stdin)</label>
+        <textarea id="stdin" class="mono" spellcheck="false" placeholder="여기에 입력을 붙여넣으세요"></textarea>
+        <div class="field-label">출력 (stdout)</div>
+        <pre id="stdout" class="mono out"></pre>
+        <div id="stderr-wrap" hidden>
+          <div class="field-label err">에러 (stderr)</div>
+          <pre id="stderr" class="mono out err"></pre>
+        </div>
+      </div>
+
+      <div class="tab-body" data-tab-body="samples" hidden>
+        <div class="samples-head">
+          <span id="judge-summary" class="muted">문제 번호를 불러오면 예제가 표시됩니다.</span>
+          <button id="refresh-samples" class="small" title="acmicpc.net에서 다시 가져오기" hidden>↻ 새로고침</button>
+        </div>
+        <div id="samples"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer muted" id="footer"></footer>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/closebrackets.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/selection/active-line.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/comment/comment.min.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>
