@@ -253,6 +253,7 @@
   async function runCustom() {
     if (state.busy) return;
     fixIndentTabs("실행");
+    await flushAutoSave();
     switchTab("io");
     setBusy(true, "실행 중…");
     $("stdout").textContent = "";
@@ -273,6 +274,7 @@
   async function runJudge() {
     if (state.busy || !state.problem || !state.samples.length) return;
     fixIndentTabs("채점");
+    await flushAutoSave();
     switchTab("samples");
     setBusy(true, "채점 중…");
     renderSamples();
@@ -374,6 +376,7 @@
       return;
     }
     if (n === state.problem && !isDirty()) { loadSamples(n); return; }
+    if (n !== state.problem) await flushAutoSave();
     if (isDirty()) {
       if (!confirm("저장하지 않은 변경 사항이 있습니다. 버리고 다른 문제를 열까요?")) {
         $("problem").value = state.problem;
@@ -424,25 +427,65 @@
     if (i >= 0) editor.setCursor(i, lines[i].length);
   }
 
-  async function save() {
+  // Saves are serialized so an auto-save and Ctrl+S never race each other.
+  let saveQueue = Promise.resolve(true);
+  function save(opts = {}) {
     if (!state.problem) {
-      alert("먼저 문제 번호를 불러오세요. 저장 위치: <문제번호>.py");
-      return;
+      if (!opts.auto) alert("먼저 문제 번호를 불러오세요. 저장 위치: <문제번호>.py");
+      return Promise.resolve(false);
     }
-    fixIndentTabs("저장");
+    clearTimeout(autoSaveTimer);
+    saveQueue = saveQueue.then(() => doSave(opts), () => doSave(opts));
+    return saveQueue;
+  }
+
+  async function doSave({ auto = false } = {}) {
+    const n = state.problem;
+    if (!n || n !== state.problem) return false;
+    if (auto && !isDirty()) return true;
+    fixIndentTabs(auto ? "자동 저장" : "저장");
     const code = editor.get();
+    if (auto) setAutoSaveStatus("저장 중…", "muted");
     try {
-      await api(`/api/solution/${state.problem}`, { code });
-      state.savedCode = code;
-      state.fileExists = true;
-      localStorage.removeItem(lsDraftKey(state.problem));
-      updateSaveState();
-      setRunStatus(chip(`${state.problem}.py 저장됨`, "ok"));
-      return true;
+      await api(`/api/solution/${n}`, { code });
     } catch (e) {
-      setRunStatus(chip(`저장 실패: ${e.message}`, "bad"));
+      // The server writes atomically, so a failed save leaves the file as it was.
+      setAutoSaveStatus(`저장 실패: ${e.message}`, "bad");
+      if (!auto) setRunStatus(chip(`저장 실패: ${e.message}`, "bad"));
       return false;
     }
+    if (n !== state.problem) return true;
+    state.savedCode = code;
+    state.fileExists = true;
+    if (!isDirty()) localStorage.removeItem(lsDraftKey(n));
+    updateSaveState();
+    setAutoSaveStatus(`${auto ? "자동 저장됨" : "저장됨"} ${new Date().toTimeString().slice(0, 8)}`, "ok");
+    if (!auto) setRunStatus(chip(`${n}.py 저장됨`, "ok"));
+    return true;
+  }
+
+  // ---------------------------------------------------------------- auto-save
+  const LS_AUTOSAVE = "boj-editor:autosave";
+  const AUTOSAVE_DELAY_MS = 2000;
+  let autoSaveTimer = 0;
+  const autoSaveOn = () => $("autosave").checked;
+
+  function setAutoSaveStatus(text, kind) {
+    const s = $("autosave-status");
+    s.textContent = text;
+    s.className = `autosave-status ${kind || ""}`;
+  }
+
+  function scheduleAutoSave() {
+    clearTimeout(autoSaveTimer);
+    if (!autoSaveOn() || !state.problem || !isDirty()) return;
+    autoSaveTimer = setTimeout(() => save({ auto: true }), AUTOSAVE_DELAY_MS);
+  }
+
+  // Before Run/Judge/switching problems: write pending edits to disk now.
+  async function flushAutoSave() {
+    if (!autoSaveOn() || !state.problem || !isDirty()) return true;
+    return save({ auto: true });
   }
 
   // ---------------------------------------------------------------- commit & push
@@ -552,11 +595,17 @@
   // ---------------------------------------------------------------- wiring
   editor.set(STARTER);
   cursorToTemplateBody();
-  editor.onChange(() => { updateSaveState(); persistDraft(); });
+  editor.onChange(() => { updateSaveState(); persistDraft(); scheduleAutoSave(); });
+  $("autosave").checked = localStorage.getItem(LS_AUTOSAVE) !== "0";
+  $("autosave").addEventListener("change", () => {
+    localStorage.setItem(LS_AUTOSAVE, autoSaveOn() ? "1" : "0");
+    if (autoSaveOn()) scheduleAutoSave();
+    else { clearTimeout(autoSaveTimer); setAutoSaveStatus("", ""); }
+  });
   $("problem-form").addEventListener("submit", (e) => { e.preventDefault(); loadProblem($("problem").value); });
   $("run").addEventListener("click", runCustom);
   $("judge").addEventListener("click", runJudge);
-  $("save").addEventListener("click", save);
+  $("save").addEventListener("click", () => save());
   $("publish").addEventListener("click", publish);
   $("refresh-samples").addEventListener("click", () => state.problem && loadSamples(state.problem, true));
   $("stdin").addEventListener("input", persistInput);

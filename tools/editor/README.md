@@ -41,6 +41,10 @@ Open <http://127.0.0.1:8765/>. You can open a problem directly with `http://127.
   paste or open a file, and again before Run/Judge/Save, so mixed tabs and spaces never cause a `TabError`.
   Tabs after the indentation, such as tabs inside strings, are left unchanged.
 - Unsaved edits are kept as a draft in the browser, so reloading the page doesn't lose them.
+- **자동 저장** (on by default; the checkbox setting is remembered) writes `<root>/<n>.py` 2 seconds after
+  you stop typing, and also before Run, Judge, and switching problems. It uses the same save as `Ctrl+S`,
+  including the tab-to-spaces conversion. The status next to the checkbox shows 저장 중…, 자동 저장됨 with
+  the time, or the error. A failed save leaves the file unchanged. Nothing is saved until a problem number is loaded.
 - **커밋 & 푸시** saves the current code and lists the files it will commit, then asks you to confirm.
   It then runs `git pull --ff-only origin main` and regenerates the problem table in the root `README.md`
   with `readme.py`. It commits only the uncommitted root-level `<n>.py` / `<n>.cpp` files you confirmed

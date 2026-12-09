@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import server  # noqa: E402
@@ -143,6 +144,17 @@ class HttpTests(unittest.TestCase):
 
     def test_rejects_invalid_number(self):
         self.assertEqual(self.request("/api/solution/0123", {"code": ""})[0], 400)
+
+    def test_failed_save_keeps_existing_file(self):
+        target = Path(self.root) / "4321.py"
+        target.write_text("old\n", encoding="utf-8")
+        with mock.patch.object(server.os, "replace", side_effect=PermissionError("locked")):
+            status, data = self.request("/api/solution/4321", {"code": "new\n"})
+        self.assertEqual(status, 500)
+        self.assertIn("locked", data["error"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
+        self.assertFalse((Path(self.root) / ".4321.py.tmp").exists())
+        target.unlink()
 
     def test_run_endpoint(self):
         status, data = self.request("/api/run", {"code": ECHO, "input": "hi"})

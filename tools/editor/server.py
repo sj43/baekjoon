@@ -385,8 +385,13 @@ def load_solution(number):
 def save_solution(number, code):
     path = solution_path(number)
     tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(code, encoding="utf-8", newline="")
-    os.replace(tmp, path)
+    # Write to a temp file, then swap it in: a failed save never leaves a partial file.
+    try:
+        tmp.write_text(code, encoding="utf-8", newline="")
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
     return {"number": number, "saved": True, "path": str(path)}
 
 

@@ -59,6 +59,11 @@ button.small { padding: 2px 8px; font-size: 12px; }
 #problem-link:hover { text-decoration: underline; }
 .save-state { margin-left: auto; }
 .save-state.dirty { color: var(--warn); }
+.autosave-status { font-size: 11px; color: var(--muted); }
+.autosave-status.ok { color: var(--ok); }
+.autosave-status.bad { color: var(--bad); font-weight: 600; }
+.autosave-toggle { display: inline-flex; align-items: center; gap: 3px; color: var(--muted); cursor: pointer; user-select: none; }
+.autosave-toggle input { margin: 0; accent-color: var(--accent); }
 
 #layout { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 #editor-wrap { flex: 1 1 auto; min-height: 120px; position: relative; }
