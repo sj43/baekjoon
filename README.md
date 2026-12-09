@@ -23,7 +23,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 60문제
+총 61문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -64,6 +64,7 @@ python tools\editor\server.py --port 8765
 | [4153](https://www.acmicpc.net/problem/4153) | 직각삼각형 | Python 3 | [4153.py](4153.py) |
 | [5557](https://www.acmicpc.net/problem/5557) | 1학년 | C++ | [5557.cpp](5557.cpp) |
 | [7576](https://www.acmicpc.net/problem/7576) | 토마토 | C++ | [7576.cpp](7576.cpp) |
+| [9019](https://www.acmicpc.net/problem/9019) | DSLR | Python 3 | [9019.py](9019.py) |
 | [9095](https://www.acmicpc.net/problem/9095) | 1, 2, 3 더하기 | C++ | [9095.cpp](9095.cpp) |
 | [9184](https://www.acmicpc.net/problem/9184) | 신나는 함수 실행 | C++ | [9184.cpp](9184.cpp) |
 | [9465](https://www.acmicpc.net/problem/9465) | 스티커 | C++ | [9465.cpp](9465.cpp) |
