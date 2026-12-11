@@ -23,11 +23,12 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 62문제
+총 63문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
 | [1012](https://www.acmicpc.net/problem/1012) | 유기농 배추 | Python 3 | [1012.py](1012.py) |
+| [1014](https://www.acmicpc.net/problem/1014) | 컨닝 | Python 3 | [1014.py](1014.py) |
 | [1074](https://www.acmicpc.net/problem/1074) | Z | C++ | [1074.cpp](1074.cpp) |
 | [1149](https://www.acmicpc.net/problem/1149) | RGB거리 | C++ | [1149.cpp](1149.cpp) |
 | [1234](https://www.acmicpc.net/problem/1234) | 크리스마스 트리 | C++ | [1234.cpp](1234.cpp) |
