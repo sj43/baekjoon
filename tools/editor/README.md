@@ -124,8 +124,11 @@ The footer shows whether PyPy and `g++` were found. When a tool is missing, its 
     **이 출력을 기대 출력으로** to keep it as the expected output. A crash or timeout still counts as a failure.
   - **테스트로 추가** on the 입력 / 출력 tab saves the current input as a test. After a clean ▶ 실행 with the same
     input, it asks whether to keep the output as the expected output too.
-  - Tests are saved per problem (for any language) in `tools/editor/.local/tests/<n>.json`, at most 50 per problem
-    and 1 MB per input or output. The folder is git-ignored, so tests stay on this PC and are never committed.
+  - Tests are saved per problem (for any language) in `tools/editor/.local/tests/<n>.json`, at most 50 per problem,
+    1 MB per input or output, and 8 MB in total. The folder is git-ignored, so tests stay on this PC and are never
+    committed. If that file can't be read (for example, after a hand edit broke its JSON), the 예제 tab shows the
+    error with the file's path, the tests can't be edited, and judging stops instead of skipping them. Fix or delete
+    the file, then reload the page.
 - **정렬** (`Shift+Alt+F`) formats the code: Python with `ruff format` (line length 88), C++ with
   `clang-format --style=Google`. The result replaces the code as one edit, so one `Ctrl+Z` undoes it. On a syntax
   error or a missing tool, the code is left untouched and the error is shown. clang-format formats broken C++ as
@@ -170,5 +173,5 @@ python -m unittest discover -s tools\editor -p "test_*.py"
 ```
 
 The C++ tests (`CppTests`) are skipped when `g++` is not found (the deep-recursion test also needs Windows), the PyPy
-tests (`PyPyTests`) when PyPy is not found, the peak-memory test where memory can't be measured, and the formatter
-tests when `ruff` or `clang-format` is missing. Everything else runs with the standard library only.
+tests (`PyPyTests`) when PyPy is not found, the peak-memory test off Windows where memory can't be measured, and the
+formatter tests when `ruff` or `clang-format` is missing. Everything else runs with the standard library only.

@@ -34,7 +34,6 @@
     samples: [],
     samplesLoading: false, // the current problem's samples are being fetched
     labels: [],
-    limits: null,      // /api/problem's per-language limits for the current problem
     problemInfo: null, // the last /api/problem response for the current problem
     tests: [],         // custom tests of state.testsProblem: [{id, input, expected|null}]
     testsProblem: "",
@@ -49,7 +48,10 @@
   // Python keeps the original key so drafts saved before languages existed still restore.
   const lsDraftKey = (n, lang) => (langInfo(lang).ext === ".py" ? `boj-editor:draft:${n}` : `boj-editor:draft:${n}:${lang}`);
   const isPython = () => langInfo().ext === ".py";
-  const limitsFor = (lang = state.lang) => (state.limits && state.limits[lang]) || null;
+  const limitsFor = (lang = state.lang) => {
+    const p = state.problemInfo;
+    return (p && p.number === state.problem && p.limits && p.limits[lang]) || null;
+  };
   function defaultLang() {
     const lang = localStorage.getItem(LS_LANG);
     return lang && state.langs[lang] ? lang : "py";
@@ -444,6 +446,8 @@
     try {
       fixIndentTabs("채점");
       await flushAutoSave();
+      // The suite as of this save, which is what the server then judges: edits made meanwhile must not count.
+      const tests = testsSnapshot();
       if (!(await saveTests())) {
         notify("내 테스트를 저장하지 못해 채점을 멈췄습니다.");
         return;
@@ -453,7 +457,6 @@
       renderSamples();
       clearTestResults();
       const code = editor.get();
-      const tests = testsSnapshot();
       state.judged = null;
       const data = await api("/api/judge", { code, problem, lang });
       if (!current()) {
@@ -464,7 +467,7 @@
       renderTestResults(data.results, lang);
       const ce = data.results.length && data.results[0].status === "CE";
       // Output-only tests are not passed or failed, but a crash or timeout in one still fails the run.
-      const broken = data.results.filter((r) => r.expected === null && r.status !== "RUN").length;
+      const broken = data.broken;
       const all = data.passed === data.total && !broken;
       const count = (kind, pred) => data.results.filter((r) => r.kind === kind && pred(r)).length;
       const parts = [];
@@ -664,6 +667,7 @@
   let testsTimer = 0;
   let testsPending = false; // edits not yet sent to the server
   let testsQueue = Promise.resolve(true);
+  let testsReady = false; // state.tests holds the current problem's saved suite: only then may it be edited
 
   const newTestId = () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
   // What a judge pass was measured against: editing any test means the pass no longer counts.
@@ -681,17 +685,22 @@
   }
 
   async function loadTests(n) {
-    clearTimeout(testsTimer);
+    // Send the previous problem's last edits; a failure is reported there and must not block judging this one.
+    testsQueue = saveTests().then(() => true);
     testsPending = false;
+    testsReady = false;
     state.tests = [];
     state.testsProblem = n;
     renderTests();
     setTestsStatus("", "");
     try {
+      await testsQueue; // an earlier visit's save of this problem lands before it is read back
       const data = await api(`/api/tests/${n}`);
       if (n !== state.testsProblem) return;
       state.tests = data.tests || [];
+      testsReady = true;
     } catch (e) {
+      // Editing stays off: a save now would replace the suite that could not be read.
       if (n === state.testsProblem) setTestsStatus(`불러오지 못했습니다: ${e.message}`, "bad");
     }
     if (n === state.testsProblem) renderTests();
@@ -707,7 +716,8 @@
   // Send pending edits now (serialized). Resolves false when the server refused them.
   function saveTests() {
     clearTimeout(testsTimer);
-    if (!testsPending) return testsQueue;
+    // Never send a suite that was not loaded: it would replace the one on disk.
+    if (!testsPending || !testsReady) return testsQueue;
     testsPending = false;
     const n = state.testsProblem;
     const tests = state.tests.map((t) => ({ id: t.id, input: t.input, expected: t.expected }));
@@ -730,6 +740,7 @@
 
   function addTest(input = "", expected = null) {
     if (!state.problem) { notify("먼저 문제 번호를 불러오세요."); return null; }
+    if (!testsReady) { notify("내 테스트를 아직 불러오지 못해 추가할 수 없습니다."); return null; }
     if (state.tests.length >= MAX_TESTS) { notify(`내 테스트는 ${MAX_TESTS}개까지 저장할 수 있습니다.`); return null; }
     const t = { id: newTestId(), input, expected };
     state.tests.push(t);
@@ -804,7 +815,8 @@
   function renderTests() {
     $("my-tests").replaceChildren(...state.tests.map(testCard));
     $("test-count").textContent = state.tests.length ? `(${state.tests.length})` : "";
-    $("add-test").disabled = !state.problem || state.tests.length >= MAX_TESTS;
+    $("add-test").disabled = !state.problem || !testsReady || state.tests.length >= MAX_TESTS;
+    $("save-as-test").disabled = Boolean(state.problem) && !testsReady;
     updateSampleCount();
     updatePaneTestsNote();
     setBusy(state.busy);
@@ -978,10 +990,7 @@
     state.judged = null;
     state.labels = [];
     hideAdvice();
-    if (!refresh) {
-      state.limits = null;
-      state.problemInfo = null;
-    }
+    if (!refresh) state.problemInfo = null;
     renderSamples();
     setBusy(state.busy);
     $("refresh-samples").hidden = false;
@@ -998,7 +1007,6 @@
       state.samples = p.samples || [];
       state.judged = null;
       state.labels = p.labels || [];
-      state.limits = p.limits || null;
       state.problemInfo = { ...p, number: n };
       renderProblem(n, p);
       renderSamples();

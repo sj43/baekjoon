@@ -137,7 +137,7 @@ class JudgeTests(unittest.TestCase):
                           ("custom", 3, "RE")])
         self.assertEqual([r.get("id") for r in res[2:]], ["t1", "t2", "t3"])
         self.assertEqual((res[3]["verdict"], res[3]["stdout"], res[3]["expected"]), ("실행됨", "y\n", None))
-        self.assertEqual(server.judge_summary(res), {"passed": 2, "total": 3, "ran": 2})
+        self.assertEqual(server.judge_summary(res), {"passed": 2, "total": 3, "ran": 2, "broken": 1})
 
     def test_custom_tests_share_a_compile_error(self):
         with mock.patch.dict(server.CONFIG, {"gxx": None}):
@@ -171,6 +171,7 @@ class TestStoreTests(unittest.TestCase):
             [{"id": "../x", "input": "", "expected": None}],
             [{"id": "a", "input": 1, "expected": None}],
             [{"id": "a", "input": "", "expected": None}, {"id": "a", "input": "", "expected": None}],
+            [{"id": f"t{i}", "input": "x" * server.MAX_TEST_BYTES, "expected": None} for i in range(9)],
             "nope",
         ]
         for tests in bad:
@@ -180,11 +181,20 @@ class TestStoreTests(unittest.TestCase):
         self.assertEqual(len(server.save_tests("1000", [{"id": f"t{i}", "input": "", "expected": None}
                                                          for i in range(50)])), 50)
 
-    def test_damaged_file_loads_as_empty(self):
-        for content in ("{", "[]", '{"tests": [{"id": 1}]}', '{"tests": "x"}'):
+    def test_damaged_file_is_an_error(self):
+        path = Path(self.dir) / "1000.json"
+        for content in ("{", "[]", '{"tests": [{"id": 1}]}', '{"tests": "x"}', None):
             with self.subTest(content=content):
-                (Path(self.dir) / "1000.json").write_text(content, encoding="utf-8")
-                self.assertEqual(server.load_tests("1000"), [])
+                if content is None:
+                    path.unlink()
+                    path.mkdir()  # unreadable, like a locked file
+                else:
+                    path.write_text(content, encoding="utf-8")
+                with mock.patch.object(server.sys, "stderr") as stderr, \
+                        self.assertRaises(server.TestsFileError) as caught:
+                    server.load_tests("1000")
+                self.assertIn(str(path), str(caught.exception))
+                self.assertIn(str(path), stderr.write.call_args[0][0])
         self.assertEqual(server.load_tests("9999"), [])
 
     def test_failed_save_keeps_existing_file(self):
@@ -222,6 +232,10 @@ class LimitTests(unittest.TestCase):
         lim = server.effective_limits("0.1 초 (하단 참고)", "128 MB", "py")
         self.assertAlmostEqual(lim["time_sec"], 2.3)
         self.assertEqual(lim["note"], "문제의 제한 섹션을 확인하세요")
+        lim = server.effective_limits("1 초 (추가 시간 없음) (하단 참고)", "128 MB", "py")
+        self.assertEqual((self.pair(lim), lim["note"]), ((1.0, 288.0), "문제의 제한 섹션을 확인하세요"))
+        lim = server.effective_limits("1 초", "4 MB (하단 참고)", "py")
+        self.assertEqual(lim["note"], "문제의 제한 섹션을 확인하세요")
 
     def test_unreadable_cells(self):
         lim = server.effective_limits("", "", "py")
@@ -237,11 +251,21 @@ class LimitTests(unittest.TestCase):
 class MemoryTests(unittest.TestCase):
     def test_peak_memory_of_a_50_mb_buffer(self):
         r = server.run_code("x = bytearray(50 * 1024 * 1024)\nx[::4096] = b'1' * len(x[::4096])\n", "")
-        if r["peak_memory_kb"] is None:
+        if os.name == "nt":
+            self.assertIsNotNone(r["peak_memory_kb"])
+        elif r["peak_memory_kb"] is None:
             self.skipTest("peak memory not measurable here")
         self.assertGreater(r["peak_memory_kb"], 40 * 1024)
         small = server.run_code("print(1)\n", "")
-        self.assertLess(small["peak_memory_kb"], r["peak_memory_kb"])
+        # Off Windows a run below an earlier child's peak has no reading.
+        if small["peak_memory_kb"] is not None:
+            self.assertLess(small["peak_memory_kb"], r["peak_memory_kb"])
+
+    def test_timed_out_run(self):
+        r = server.run_code("while True:\n    pass\n", "", timeout=1)
+        self.assertTrue(r["timed_out"])
+        if os.name == "nt":
+            self.assertIsNotNone(r["peak_memory_kb"])
 
     def test_compile_failure_has_no_memory(self):
         with mock.patch.dict(server.CONFIG, {"gxx": None}):
@@ -554,7 +578,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status, 500)
         self.assertIn("locked", data["error"])
         self.assertEqual(target.read_text(encoding="utf-8"), "old\n")
-        self.assertFalse((Path(self.root) / ".4321.py.tmp").exists())
+        self.assertEqual(list(Path(self.root).glob(".4321.py*")), [])
         target.unlink()
 
     def test_run_endpoint(self):
@@ -610,8 +634,37 @@ class HttpTests(unittest.TestCase):
             self.assertIn("1 MB", data["error"])
             self.assertEqual(self.request("/api/tests/1000", {"tests": "x"})[0], 400)
             self.assertEqual(self.request("/api/tests/0123")[0], 400)
-            self.assertEqual(self.request("/api/tests/1000", body, {"X-BOJ-Editor": ""})[0], 403)
+            self.assertEqual(self.request("/api/tests/0123", body)[0], 400)
+            other = {"tests": [{"id": "b", "input": "evil\n", "expected": None}]}
+            self.assertEqual(self.request("/api/tests/1000", other, {"X-BOJ-Editor": ""})[0], 403)
             self.assertEqual(self.request("/api/tests/1000")[1], body)
+        self.assertEqual(sorted(p.name for p in Path(tests_dir).iterdir()), ["1000.json"])
+
+    def test_largest_test_fits_in_one_request(self):
+        tests_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tests_dir, ignore_errors=True)
+        # Newlines double in JSON: about 4 MB, over the cap for other requests.
+        half = server.MAX_TEST_BYTES // 2
+        body = {"tests": [{"id": "big", "input": "1\n" * half, "expected": "2\n" * half}]}
+        with mock.patch.dict(server.CONFIG, {"tests_dir": Path(tests_dir)}):
+            self.assertEqual(self.request("/api/tests/1000", body)[0], 200)
+            self.assertEqual(self.request("/api/tests/1000")[1], body)
+
+    def test_unreadable_tests_file_is_reported_not_skipped(self):
+        cache, tests_dir = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (cache, tests_dir):
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        info = {"number": "1003", "url": "u", "title": "T", "samples": [{"input": "1\n", "output": "1\n"}],
+                "version": server.CACHE_VERSION}
+        (Path(cache) / "problem-1003.json").write_text(json.dumps(info), encoding="utf-8")
+        path = Path(tests_dir) / "1003.json"
+        path.write_text("{", encoding="utf-8")
+        with mock.patch.dict(server.CONFIG, {"cache_dir": Path(cache), "tests_dir": Path(tests_dir)}):
+            for status, data in (self.request("/api/tests/1003"),
+                                 self.request("/api/judge", {"code": ECHO, "problem": "1003"})):
+                self.assertEqual(status, 500)
+                self.assertIn(str(path), data["error"])
+        self.assertEqual(path.read_text(encoding="utf-8"), "{")
 
     def test_judge_custom_tests_without_samples(self):
         cache, tests_dir = tempfile.mkdtemp(), tempfile.mkdtemp()

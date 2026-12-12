@@ -450,10 +450,15 @@ def judge(code, samples, lang="py", tests=()):
 
 
 def judge_summary(results):
-    """Counts for the judge response: only results with an expected output are passed/failed."""
+    """Counts for the judge response: only results with an expected output are passed/failed.
+
+    `broken` counts output-only results that did not end as RUN (a crash, timeout, output or compile
+    error): they are not passed or failed, but they still fail the run.
+    """
     checked = [r for r in results if r["expected"] is not None]
     return {"passed": sum(r["status"] == "AC" for r in checked), "total": len(checked),
-            "ran": len(results) - len(checked)}
+            "ran": len(results) - len(checked),
+            "broken": sum(r["expected"] is None and r["status"] != "RUN" for r in results)}
 
 
 # --------------------------------------------------------------------------
@@ -681,13 +686,17 @@ def load_solution(number, lang="py"):
 
 
 def _write_atomic(path, text):
-    """Write to a temp file, then swap it in: a failed write never leaves a partial file."""
-    tmp = path.with_name(f".{path.name}.tmp")
+    """Write to a temp file, then swap it in: a failed write never leaves a partial file.
+
+    Each write gets its own temp file, so concurrent saves of the same file never mix their bytes.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
-        tmp.write_text(text, encoding="utf-8", newline="")
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
         os.replace(tmp, path)
-    except OSError:
-        tmp.unlink(missing_ok=True)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
         raise
 
 
@@ -703,8 +712,15 @@ def save_solution(number, code, lang="py"):
 
 MAX_TESTS = 50
 MAX_TEST_BYTES = 1024 * 1024
+MAX_SUITE_BYTES = 8 * 1024 * 1024
+# The whole suite comes in one POST, and JSON may escape a control character as \uXXXX: 6 bytes for 1.
+MAX_TESTS_BODY = 6 * MAX_SUITE_BYTES + 64 * 1024
 TEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TESTS_FILE_VERSION = 1
+
+
+class TestsFileError(Exception):
+    """A custom-test file exists but cannot be read; it is reported, never treated as empty."""
 
 
 def _tests_path(number):
@@ -720,6 +736,7 @@ def _validate_tests(tests):
     if len(tests) > MAX_TESTS:
         raise ValueError(f"테스트는 {MAX_TESTS}개까지 저장할 수 있습니다.")
     out, ids = [], set()
+    total = 0
     for t in tests:
         if not isinstance(t, dict):
             raise ValueError("each test must be an object")
@@ -729,8 +746,12 @@ def _validate_tests(tests):
         if not isinstance(stdin_text, str) or not (expected is None or isinstance(expected, str)):
             raise ValueError("input and expected must be strings")
         for text in (stdin_text, expected or ""):
-            if len(text.encode("utf-8")) > MAX_TEST_BYTES:
+            size = len(text.encode("utf-8"))
+            if size > MAX_TEST_BYTES:
                 raise ValueError("입력과 기대 출력은 각각 1 MB까지입니다.")
+            total += size
+        if total > MAX_SUITE_BYTES:
+            raise ValueError(f"입력과 기대 출력은 모두 합쳐 {MAX_SUITE_BYTES // (1024 * 1024)} MB까지입니다.")
         ids.add(test_id)
         out.append({"id": test_id, "input": stdin_text.replace("\r\n", "\n"),
                     "expected": None if expected is None else expected.replace("\r\n", "\n")})
@@ -738,13 +759,16 @@ def _validate_tests(tests):
 
 
 def load_tests(number):
-    """A problem's custom tests; a missing or damaged file gives an empty list."""
+    """A problem's custom tests; a missing file gives an empty list, an unreadable one TestsFileError."""
     path = _tests_path(number)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return _validate_tests(data.get("tests"))
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError, AttributeError) as e:
+        sys.stderr.write(f"custom tests: cannot read {path}: {e}\n")
+        raise TestsFileError(f"내 테스트 파일을 읽지 못했습니다 ({path}): {e}") from e
 
 
 def save_tests(number, tests):
@@ -889,9 +913,9 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return not origin or bool(LOCAL_ORIGIN_RE.match(origin))
 
-    def _read_json(self):
+    def _read_json(self, limit=MAX_BODY):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        if length > limit:
             raise ValueError("request too large")
         data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         if not isinstance(data, dict):
@@ -931,7 +955,10 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             if not PROBLEM_RE.match(m.group(1)):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
-            return self._json({"tests": load_tests(m.group(1))})
+            try:
+                return self._json({"tests": load_tests(m.group(1))})
+            except TestsFileError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
         return self._static(path)
 
     def _static(self, path):
@@ -945,11 +972,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._host_ok() or not self._api_post_ok():
             return self._error(HTTPStatus.FORBIDDEN, "forbidden")
+        path = self.path.partition("?")[0]
+        tests_route = re.match(r"^/api/tests/(\d+)$", path)
         try:
-            data = self._read_json()
+            data = self._read_json(MAX_TESTS_BODY if tests_route else MAX_BODY)
         except (ValueError, UnicodeDecodeError) as e:
             return self._error(HTTPStatus.BAD_REQUEST, f"bad request: {e}")
-        path = self.path.partition("?")[0]
 
         if path == "/api/git/publish":
             files = data.get("files")
@@ -962,10 +990,9 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 PUBLISH_LOCK.release()
 
-        m = re.match(r"^/api/tests/(\d+)$", path)
-        if m:
+        if tests_route:
             try:
-                return self._json({"tests": save_tests(m.group(1), data.get("tests"))})
+                return self._json({"tests": save_tests(tests_route.group(1), data.get("tests"))})
             except ValueError as e:
                 return self._error(HTTPStatus.BAD_REQUEST, str(e))
             except OSError as e:
@@ -1001,7 +1028,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
             problem = get_problem(number, need_statement=False)
             samples = problem.get("samples") or []
-            tests = load_tests(number)
+            try:
+                tests = load_tests(number)
+            except TestsFileError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
             if not samples and not tests:
                 return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
             results = judge(code, samples, lang=lang, tests=tests)
