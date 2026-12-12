@@ -24,8 +24,10 @@ from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import gitops
+import languages
 import statement
 
 HERE = Path(__file__).resolve().parent
@@ -41,18 +43,7 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-STARTER_CODE = (
-    "import sys\n"
-    "\n"
-    "\n"
-    "def main():\n"
-    "    read = sys.stdin.readline\n"
-    "    write = sys.stdout.write\n"
-    "    \n"
-    "\n"
-    "\n"
-    "main()\n"
-)
+STARTER_CODE = languages.LANGUAGES["py"]["starter"]
 SCRIPT_NAME = "solution.py"
 MAX_BODY = 2 * 1024 * 1024
 
@@ -381,16 +372,20 @@ def title_for(number):
 # Solution files
 # --------------------------------------------------------------------------
 
-def solution_path(number):
+def solution_path(number, lang="py"):
     if not PROBLEM_RE.match(number):
         raise ValueError("invalid problem number")
-    return Path(CONFIG["root"]) / f"{number}.py"
+    lang = languages.get(lang)
+    return Path(CONFIG["root"]) / f"{number}{languages.LANGUAGES[lang]['ext']}"
 
 
-def load_solution(number):
-    path = solution_path(number)
+def load_solution(number, lang="py"):
+    lang = languages.get(lang)
+    path = solution_path(number, lang)
+    others = [key for key in languages.LANGUAGES if key != lang and solution_path(number, key).is_file()]
+    result = {"number": number, "lang": lang, "others": others, "path": str(path)}
     if not path.is_file():
-        return {"number": number, "exists": False, "code": STARTER_CODE, "path": str(path)}
+        return {**result, "exists": False, "code": languages.LANGUAGES[lang]["starter"]}
     raw = path.read_bytes()
     for enc in ("utf-8-sig", "cp949"):
         try:
@@ -400,11 +395,11 @@ def load_solution(number):
             continue
     else:
         code = raw.decode("utf-8", errors="replace")
-    return {"number": number, "exists": True, "code": code.replace("\r\n", "\n"), "path": str(path)}
+    return {**result, "exists": True, "code": code.replace("\r\n", "\n")}
 
 
-def save_solution(number, code):
-    path = solution_path(number)
+def save_solution(number, code, lang="py"):
+    path = solution_path(number, lang)
     tmp = path.with_name(f".{path.name}.tmp")
     # Write to a temp file, then swap it in: a failed save never leaves a partial file.
     try:
@@ -413,7 +408,23 @@ def save_solution(number, code):
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
-    return {"number": number, "saved": True, "path": str(path)}
+    return {"number": number, "lang": languages.get(lang), "saved": True, "path": str(path)}
+
+
+def tool_status(lang):
+    """(run available, reason, format available, reason) for a language on this machine."""
+    run_ok, run_reason = (True, "") if lang == "py" else (False, "g++ 없음")
+    return run_ok, run_reason, False, "정렬 도구 없음"
+
+
+def language_list():
+    out = []
+    for key, spec in languages.LANGUAGES.items():
+        run_ok, run_reason, fmt_ok, fmt_reason = tool_status(key)
+        out.append({"key": key, "name": spec["name"], "boj_id": spec["boj_id"], "ext": spec["ext"],
+                    "mode": spec["mode"], "indent": spec["indent"], "starter": spec["starter"],
+                    "run": run_ok, "run_reason": run_reason, "format": fmt_ok, "format_reason": fmt_reason})
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -424,6 +435,10 @@ STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; ch
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 PUBLISH_LOCK = threading.Lock()
+
+
+def _query_lang(query):
+    return parse_qs(query).get("lang", [None])[0]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -484,13 +499,14 @@ class Handler(BaseHTTPRequestHandler):
                 "python": CONFIG["python"],
                 "python_version": CONFIG.get("python_version", platform.python_version()),
                 "timeout": CONFIG["timeout"],
+                "languages": language_list(),
             })
         if path == "/api/git/status":
             return self._json(gitops.status(CONFIG["root"]))
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
             try:
-                return self._json(load_solution(m.group(1)))
+                return self._json(load_solution(m.group(1), _query_lang(query)))
             except ValueError as e:
                 return self._error(HTTPStatus.BAD_REQUEST, str(e))
         m = re.match(r"^/api/problem/(\d+)$", path)
@@ -551,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
             try:
-                return self._json(save_solution(m.group(1), code))
+                return self._json(save_solution(m.group(1), code, _query_lang(self.path.partition("?")[2])))
             except ValueError as e:
                 return self._error(HTTPStatus.BAD_REQUEST, str(e))
             except OSError as e:

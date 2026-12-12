@@ -188,6 +188,29 @@ class HttpTests(unittest.TestCase):
     def test_rejects_invalid_number(self):
         self.assertEqual(self.request("/api/solution/0123", {"code": ""})[0], 400)
 
+    def test_solution_per_language(self):
+        status, data = self.request("/api/solution/2222?lang=cpp")
+        self.assertEqual((status, data["exists"], data["lang"]), (200, False, "cpp"))
+        self.assertIn("int main() {", data["code"])
+        self.request("/api/solution/2222?lang=cpp", {"code": "int main(){}\n"})
+        self.request("/api/solution/2222", {"code": "print(1)\n"})
+        self.assertTrue((Path(self.root) / "2222.cpp").is_file())
+        self.assertEqual(self.request("/api/solution/2222")[1]["others"], ["cpp"])
+        self.assertEqual(self.request("/api/solution/2222?lang=cpp")[1]["code"], "int main(){}\n")
+        for name in ("2222.cpp", "2222.py"):
+            (Path(self.root) / name).unlink()
+
+    def test_unknown_language_rejected(self):
+        self.assertEqual(self.request("/api/solution/2222?lang=java")[0], 400)
+        self.assertEqual(self.request("/api/solution/2222?lang=java", {"code": "x"})[0], 400)
+        self.assertFalse((Path(self.root) / "2222.java").exists())
+
+    def test_config_lists_languages(self):
+        langs = {l["key"]: l for l in self.request("/api/config")[1]["languages"]}
+        self.assertEqual((langs["py"]["boj_id"], langs["cpp"]["boj_id"]), (28, 84))
+        self.assertEqual((langs["py"]["ext"], langs["cpp"]["ext"]), (".py", ".cpp"))
+        self.assertTrue(langs["py"]["run"])
+
     def test_failed_save_keeps_existing_file(self):
         target = Path(self.root) / "4321.py"
         target.write_text("old\n", encoding="utf-8")
