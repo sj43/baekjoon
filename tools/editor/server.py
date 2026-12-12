@@ -26,6 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import gitops
+import statement
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = HERE.parent.parent
@@ -34,6 +35,8 @@ STATIC_DIR = HERE / "static"
 
 PROBLEM_RE = re.compile(r"^[1-9][0-9]{0,5}$")
 BOJ_URL = "https://www.acmicpc.net/problem/{}"
+# Bump when the cached problem JSON gains fields; older caches are refetched when needed.
+CACHE_VERSION = 2
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -296,11 +299,17 @@ def parse_problem_html(page):
         })
         i += 1
     cells = parser.info_cells
+    body = statement.extract(page)
+    for index, explain in body["explains"].items():
+        if index <= len(samples):
+            samples[index - 1]["explain"] = explain
     return {
         "title": " ".join(texts.get("problem_title", "").split()),
         "time_limit": cells[0] if len(cells) > 0 else "",
         "memory_limit": cells[1] if len(cells) > 1 else "",
         "samples": samples,
+        "labels": body["labels"],
+        "sections": body["sections"],
     }
 
 
@@ -315,27 +324,39 @@ def _fetch_html(url):
         return resp.read().decode(charset, errors="replace")
 
 
-def get_problem(number, refresh=False, fetch=None):
+def get_problem(number, refresh=False, fetch=None, need_statement=True):
+    """Problem info from the cache or acmicpc.net.
+
+    `need_statement=False` accepts caches written before statements were stored (enough
+    for titles), so README generation never refetches every solved problem.
+    """
     fetch = fetch or _fetch_html
     url = BOJ_URL.format(number)
     cache_file = Path(CONFIG["cache_dir"]) / f"problem-{number}.json"
+    stale = None
     if not refresh and cache_file.is_file():
         try:
             data = json.loads(cache_file.read_text(encoding="utf-8"))
             data["cached"] = True
-            return data
-        except (OSError, ValueError):
+            if not need_statement or data.get("version", 1) >= CACHE_VERSION:
+                return data
+            stale = data
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
     base = {"number": number, "url": url, "title": "", "samples": []}
     try:
         info = parse_problem_html(fetch(url))
     except urllib.error.HTTPError as e:
+        if stale:
+            return stale
         msg = "문제를 찾을 수 없습니다." if e.code == 404 else f"acmicpc.net 응답 오류 (HTTP {e.code})"
         return {**base, "error": msg}
     except (urllib.error.URLError, OSError, ValueError) as e:
+        if stale:
+            return stale
         return {**base, "error": f"예제를 가져오지 못했습니다: {getattr(e, 'reason', e)}"}
 
-    info.update({"number": number, "url": url})
+    info.update({"number": number, "url": url, "version": CACHE_VERSION})
     if not info["title"] and not info["samples"]:
         info["error"] = "페이지에서 문제 정보를 찾지 못했습니다."
         return info
@@ -350,7 +371,7 @@ def get_problem(number, refresh=False, fetch=None):
 
 def title_for(number):
     """Problem title for README generation ('' when unavailable)."""
-    info = get_problem(number)
+    info = get_problem(number, need_statement=False)
     if not info.get("cached"):
         time.sleep(0.3)  # be gentle with acmicpc.net when filling the cache
     return info.get("title", "")

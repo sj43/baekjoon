@@ -23,6 +23,13 @@ PAGE = """<html><body>
 <pre class="sampledata" id="sample-output-2">x&lt;y</pre>
 </body></html>"""
 
+PAGE_WITH_STATEMENT = PAGE.replace("</body>", """
+<section id="description" class="problem-section"><div class="headline"><h2>문제</h2></div>
+<div id="problem_description" class="problem-text"><p>입력을 그대로 출력한다.<script>x()</script></p></div></section>
+<section id="sample_explain_1" class="problem-section">
+<div id="problem_sample_explain_1" class="problem-text"><p>그대로 출력</p></div></section>
+</body>""")
+
 ECHO = "import sys\nsys.stdout.write(sys.stdin.read())\n"
 
 
@@ -103,6 +110,42 @@ class ProblemTests(unittest.TestCase):
         self.assertIn("offline", info["error"])
         self.assertEqual(info["samples"], [])
         self.assertFalse(any(Path(self.cache).iterdir()))
+
+    def test_statement_in_problem_and_cache_version(self):
+        info = server.get_problem("1234", fetch=lambda url: PAGE_WITH_STATEMENT)
+        self.assertEqual(info["version"], server.CACHE_VERSION)
+        self.assertEqual(info["sections"][0]["heading"], "문제")
+        self.assertNotIn("<script", info["sections"][0]["html"])
+        self.assertEqual(info["samples"][0]["explain"], "<p>그대로 출력</p>")
+        self.assertNotIn("explain", info["samples"][1])
+        self.assertEqual(info["labels"], [])
+
+    def test_old_cache_refetched_for_statement_but_not_for_title(self):
+        old = {"number": "1234", "url": "u", "title": "Old", "samples": []}
+        (Path(self.cache) / "problem-1234.json").write_text(json.dumps(old), encoding="utf-8")
+        calls = []
+
+        def fetch(url):
+            calls.append(url)
+            return PAGE_WITH_STATEMENT
+
+        self.assertEqual(server.title_for("1234"), "Old")
+        self.assertEqual(calls, [])
+        self.assertEqual(server.get_problem("1234", fetch=fetch)["version"], server.CACHE_VERSION)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(server.get_problem("1234", fetch=fetch)["cached"])
+        self.assertEqual(len(calls), 1)
+
+    def test_old_cache_still_served_when_refetch_fails(self):
+        old = {"number": "1234", "url": "u", "title": "Old", "samples": [{"input": "1\n", "output": "1\n"}]}
+        (Path(self.cache) / "problem-1234.json").write_text(json.dumps(old), encoding="utf-8")
+
+        def fetch(url):
+            raise urllib.error.URLError("offline")
+
+        info = server.get_problem("1234", fetch=fetch)
+        self.assertEqual((info["title"], info["samples"], info["cached"]), ("Old", old["samples"], True))
+        self.assertNotIn("error", info)
 
 
 class HttpTests(unittest.TestCase):
