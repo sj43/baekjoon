@@ -63,7 +63,9 @@ The footer shows whether `g++` was found. When a tool is missing, its buttons ar
   Each sample has **입력에 넣기** (puts it in the stdin box) and **복사**. Collapse the pane with **◀**, reopen it
   with **▶ 문제**, and drag its edge to resize it. Width and collapsed state are remembered.
 - The fetched HTML is cleaned on the server with an allow-list before it reaches the page: no scripts,
-  event handlers, styles, or non-http(s) links. Images load without a referrer.
+  event handlers, styles, or non-http(s) links. Images load without a referrer. Links inside math (`\href`) are
+  turned off, and the page is served with a Content-Security-Policy that only runs scripts from the editor and
+  its two CDNs.
 - **언어** chooses Python 3 or C++17 for writing and submitting.
   - Picking a language on the toolbar also makes it your default for new problems.
   - Opening a problem picks the language automatically and never changes the default: the language of its
@@ -90,10 +92,10 @@ The footer shows whether `g++` was found. When a tool is missing, its buttons ar
   error or a missing tool, the code is left untouched and the error is shown. clang-format formats broken C++ as
   best it can instead of reporting an error.
 - **제출 ↗** saves the code, copies it to the clipboard, and opens `https://www.acmicpc.net/submit/<n>` in a new
-  tab. If the current code has not passed every sample (not judged, failed, or changed since the last judge), it
-  asks first. On the BOJ page, log in if needed, pick the same language (Python 3 or C++17), paste with `Ctrl+V`,
-  and submit. The submit page is protected by Cloudflare Turnstile, so the final submit is always yours. The
-  editor never stores your BOJ password or cookies.
+  tab. If the current code has not passed every sample (not judged, failed, changed since the last judge, or the
+  samples are still loading), it asks first. On the BOJ page, log in if needed, pick the same language (Python 3
+  or C++17), paste with `Ctrl+V`, and submit. The submit page is protected by Cloudflare Turnstile, so the final
+  submit is always yours. The editor never stores your BOJ password or cookies.
   - In a regular browser (Edge, Chrome) the submit page opens in a new tab.
   - The GitHub Copilot app's browser panel blocks new tabs, so nothing would open. The editor detects this and
     shows the URL instead, with **이 창에서 열기** to open it in the same panel. The code is already saved, so go

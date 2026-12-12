@@ -34,6 +34,7 @@
     savedCode: FALLBACK_LANGS.py.starter,
     fileExists: false,
     samples: [],
+    samplesLoading: false, // the current problem's samples are being fetched
     labels: [],
     judged: null,      // {lang, code} of the last judge run where every sample passed
     busy: false,
@@ -411,10 +412,11 @@
     formatting = true;
     $("format").disabled = true;
     const code = editor.get();
+    const problem = state.problem;
     const lang = state.lang;
     try {
       const data = await api("/api/format", { code, lang });
-      if (lang !== state.lang || editor.get() !== code) {
+      if (problem !== state.problem || lang !== state.lang || editor.get() !== code) {
         notify("정렬하는 동안 코드가 바뀌어 결과를 적용하지 않았습니다.");
       } else if (data.code === code) {
         notify("이미 정렬되어 있습니다.");
@@ -448,7 +450,7 @@
     const info = langInfo();
     const code = editor.get();
     const passed = state.judged && state.judged.problem === n && state.judged.lang === lang && state.judged.code === code;
-    if (state.samples.length && !passed) {
+    if ((state.samples.length || state.samplesLoading) && !passed) {
       const ok = await showDialog("제출", [
         el("p", { text: "예제를 아직 통과하지 않았어요. 그래도 제출할까요?" }),
         el("p", { class: "muted", text: "마지막 채점 뒤에 코드가 바뀌었거나, 채점하지 않았거나, 통과하지 못한 예제가 있습니다." }),
@@ -558,8 +560,9 @@
   function loadMathJax() {
     if (mathJaxReady) return mathJaxReady;
     window.MathJax = {
-      // Statements come from acmicpc.net: the safe filter keeps \href, \style and \cssId
-      // from adding javascript: links, page-covering styles or ids that shadow our controls.
+      // Statements come from acmicpc.net: the safe filter drops \href links (a scheme split by a tab
+      // slips past protocol checks) and keeps \style and \cssId from page-covering styles or ids that
+      // shadow our controls.
       loader: { load: ["ui/safe"] },
       tex: {
         inlineMath: [["$", "$"], ["\\(", "\\)"]],
@@ -568,7 +571,7 @@
       },
       options: {
         ignoreHtmlClass: "mathjax_ignore",
-        safeOptions: { safeProtocols: { http: true, https: true, file: false, javascript: false, data: false } },
+        safeOptions: { allow: { URLs: "none", classes: "safe", cssIDs: "safe", styles: "safe" } },
       },
       startup: { typeset: false },
     };
@@ -654,7 +657,10 @@
   }
 
   async function loadProblemInfo(n, refresh) {
+    // A pass only counts against the samples it was judged on.
     state.samples = [];
+    state.samplesLoading = true;
+    state.judged = null;
     state.labels = [];
     renderSamples();
     setBusy(state.busy);
@@ -670,6 +676,7 @@
       if (n !== state.problem) return;
       state.title = p.title || "";
       state.samples = p.samples || [];
+      state.judged = null;
       state.labels = p.labels || [];
       renderProblem(n, p);
       renderSamples();
@@ -684,6 +691,7 @@
       $("problem-body").replaceChildren(paneMessage(`문제를 불러오지 못했습니다: ${e.message}`, "pane-error"));
       $("judge-summary").textContent = `예제를 불러오지 못했습니다: ${e.message}`;
     } finally {
+      if (n === state.problem) state.samplesLoading = false;
       setBusy(state.busy);
       updateSaveState();
     }
@@ -829,6 +837,11 @@
       if (n !== state.problem) return;
       const note = stashEdits();
       applySolution(n, sol, note ? [note] : []);
+      // The other language's verdicts don't belong to this solution.
+      renderSamples();
+      if (state.samples.length) {
+        $("judge-summary").textContent = `예제 ${state.samples.length}개 — Ctrl+Shift+Enter로 채점${spjNote()}`;
+      }
     } finally {
       $("language").disabled = false;
     }

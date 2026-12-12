@@ -445,17 +445,18 @@ def get_problem(number, refresh=False, fetch=None, need_statement=True):
     """Problem info from the cache or acmicpc.net.
 
     `need_statement=False` accepts caches written before statements were stored (enough
-    for titles), so README generation never refetches every solved problem.
+    for titles), so README generation never refetches every solved problem. `refresh=True`
+    always refetches, but still falls back to the cache when the new page is unusable.
     """
     fetch = fetch or _fetch_html
     url = BOJ_URL.format(number)
     cache_file = Path(CONFIG["cache_dir"]) / f"problem-{number}.json"
     stale = None
-    if not refresh and cache_file.is_file():
+    if cache_file.is_file():
         try:
             data = json.loads(cache_file.read_text(encoding="utf-8"))
             data["cached"] = True
-            if not need_statement or data.get("version", 1) >= CACHE_VERSION:
+            if not refresh and (not need_statement or data.get("version", 1) >= CACHE_VERSION):
                 return data
             stale = data
         except (OSError, ValueError, TypeError, AttributeError):
@@ -596,8 +597,11 @@ def format_code(code, lang):
     if not argv:
         return {"error": _formatter_missing(lang)}
     try:
-        r = subprocess.run(argv, input=code.encode("utf-8"), capture_output=True, timeout=FORMAT_TIMEOUT,
-                           cwd=tempfile.gettempdir())
+        # A private working folder: `python -m` puts the cwd first on sys.path, and the shared
+        # temp folder could hold a planted ruff.py.
+        with tempfile.TemporaryDirectory(prefix="boj-fmt-", ignore_cleanup_errors=True) as workdir:
+            r = subprocess.run(argv, input=code.encode("utf-8"), capture_output=True, timeout=FORMAT_TIMEOUT,
+                               cwd=workdir)
     except subprocess.TimeoutExpired:
         return {"error": "정렬 시간 초과"}
     except OSError as e:
@@ -614,6 +618,8 @@ def format_code(code, lang):
 
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+# The page shows statement HTML from acmicpc.net: only our own and the CDNs' scripts may run.
+PAGE_CSP = "script-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; object-src 'none'; base-uri 'none'"
 LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 PUBLISH_LOCK = threading.Lock()
 
@@ -628,12 +634,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
 
-    def _send(self, status, body, content_type):
+    def _send(self, status, body, content_type, headers=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -702,7 +710,9 @@ class Handler(BaseHTTPRequestHandler):
         target = (STATIC_DIR / path.lstrip("/")).resolve()
         if STATIC_DIR.resolve() not in target.parents or not target.is_file():
             return self._error(HTTPStatus.NOT_FOUND, "not found")
-        self._send(HTTPStatus.OK, target.read_bytes(), STATIC_TYPES.get(target.suffix, "application/octet-stream"))
+        headers = {"Content-Security-Policy": PAGE_CSP} if target.suffix == ".html" else None
+        self._send(HTTPStatus.OK, target.read_bytes(), STATIC_TYPES.get(target.suffix, "application/octet-stream"),
+                   headers)
 
     def do_POST(self):
         if not self._host_ok() or not self._api_post_ok():

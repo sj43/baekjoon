@@ -1,9 +1,11 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -75,6 +77,22 @@ class RunTests(unittest.TestCase):
         self.assertIsNone(r["exit_code"])
         self.assertEqual(res[0]["status"], "CE")
 
+    def test_compiler_that_cannot_start_is_a_compile_error(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        with mock.patch.dict(server.CONFIG, {"gxx": str(Path(tmp) / "missing" / "g++.exe")}):
+            r = server.run_code("int main(){}\n", "", lang="cpp")
+        self.assertIn("실행할 수 없습니다", r["compile_error"])
+        self.assertIsNone(r["exit_code"])
+
+    def test_compile_timeout_kills_compiler(self):
+        # Python stands in for g++: it runs Main.cc as a script and ignores the g++ flags.
+        start = time.monotonic()
+        with mock.patch.dict(server.CONFIG, {"gxx": sys.executable}), mock.patch.object(server, "COMPILE_TIMEOUT", 0.5):
+            r = server.run_code("import time\ntime.sleep(30)\n", "", lang="cpp")
+        self.assertEqual(r["compile_error"], "컴파일 시간 초과")
+        self.assertLess(time.monotonic() - start, 10)
+
 
 class JudgeTests(unittest.TestCase):
     def test_boj_style_comparison(self):
@@ -145,6 +163,13 @@ class CppTests(unittest.TestCase):
         self.assertEqual(server.run_code("int main(){return 3;}", "", lang="cpp")["exit_code"], 3)
         self.assertTrue(server.run_code("int main(){for(;;);}", "", timeout=1, lang="cpp")["timed_out"])
 
+    def test_cpp17_and_boj_defines(self):
+        code = ("#ifndef ONLINE_JUDGE\n#error ONLINE_JUDGE is not defined\n#endif\n"
+                "#ifndef BOJ\n#error BOJ is not defined\n#endif\n"
+                "static_assert(__cplusplus == 201703L, \"not C++17\");\nint main(){}\n")
+        r = server.run_code(code, "", lang="cpp")
+        self.assertEqual((r["compile_error"], r["exit_code"]), (None, 0))
+
     @unittest.skipUnless(os.name == "nt", "the 256 MB stack flag is Windows-only")
     def test_deep_recursion(self):
         # volatile frame keeps GCC from turning the recursion into a loop; ~200000 frames need well over 2 MB
@@ -177,6 +202,28 @@ class FormatTests(unittest.TestCase):
     def test_missing_tool_returns_install_hint(self):
         with mock.patch.object(server, "find_formatter", return_value=None):
             self.assertIn("pip install ruff clang-format", server.format_code("x=1\n", "py")["error"])
+
+    def test_formatter_failures_return_only_an_error(self):
+        cases = [
+            (subprocess.TimeoutExpired("clang-format", server.FORMAT_TIMEOUT), "정렬 시간 초과"),
+            (OSError("denied"), "clang-format를 실행할 수 없습니다: denied"),
+            (subprocess.CompletedProcess([], 1, stdout=b"partial", stderr=b"bad"), "bad"),
+        ]
+        for outcome, error in cases:
+            with self.subTest(error=error), \
+                    mock.patch.object(server, "find_formatter", return_value=["fake-clang-format"]), \
+                    mock.patch.object(server.subprocess, "run", side_effect=[outcome]):
+                result = server.format_code("int main(){}\n", "cpp")
+                self.assertNotIn("code", result)
+                self.assertEqual(result["error"], error)
+
+    @unittest.skipUnless(server.find_formatter("py"), "ruff not installed")
+    def test_ruff_planted_in_temp_folder_is_not_run(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        (Path(tmp) / "ruff.py").write_text("raise SystemExit('planted ruff.py ran')\n", encoding="utf-8")
+        with mock.patch.object(server.tempfile, "tempdir", tmp):
+            self.assertEqual(server.format_code("x=1\n", "py"), {"code": "x = 1\n"})
 
 
 class ProblemTests(unittest.TestCase):
@@ -254,23 +301,25 @@ class ProblemTests(unittest.TestCase):
     def test_old_cache_still_served_when_refetch_fails(self):
         old = {"number": "1234", "url": "u", "title": "Old", "samples": [{"input": "1\n", "output": "1\n"}]}
         (Path(self.cache) / "problem-1234.json").write_text(json.dumps(old), encoding="utf-8")
-        for error in (urllib.error.HTTPError("u", 403, "Forbidden", None, None), urllib.error.URLError("offline")):
-            with self.subTest(error=error):
-                info = server.get_problem("1234", fetch=mock.Mock(side_effect=error))
-                self.assertEqual((info["title"], info["samples"], info["cached"]), ("Old", old["samples"], True))
-                self.assertNotIn("error", info)
+        for refresh in (False, True):
+            for error in (urllib.error.HTTPError("u", 403, "Forbidden", None, None), urllib.error.URLError("offline")):
+                with self.subTest(refresh=refresh, error=error):
+                    info = server.get_problem("1234", refresh=refresh, fetch=mock.Mock(side_effect=error))
+                    self.assertEqual((info["title"], info["samples"], info["cached"]), ("Old", old["samples"], True))
+                    self.assertNotIn("error", info)
 
     def test_old_cache_kept_when_refetch_has_no_samples(self):
         old = {"number": "1234", "url": "u", "title": "Old", "samples": [{"input": "1\n", "output": "1\n"}]}
         cache_file = Path(self.cache) / "problem-1234.json"
         cache_file.write_text(json.dumps(old), encoding="utf-8")
         title_only = '<html><body><span id="problem_title">New</span></body></html>'
-        for page in ("<html></html>", title_only):
-            with self.subTest(page=page):
-                info = server.get_problem("1234", fetch=mock.Mock(return_value=page))
-                self.assertEqual((info["title"], info["samples"]), ("Old", old["samples"]))
-                self.assertNotIn("error", info)
-                self.assertEqual(json.loads(cache_file.read_text(encoding="utf-8")), old)
+        for refresh in (False, True):
+            for page in ("<html></html>", title_only):
+                with self.subTest(refresh=refresh, page=page):
+                    info = server.get_problem("1234", refresh=refresh, fetch=mock.Mock(return_value=page))
+                    self.assertEqual((info["title"], info["samples"]), ("Old", old["samples"]))
+                    self.assertNotIn("error", info)
+                    self.assertEqual(json.loads(cache_file.read_text(encoding="utf-8")), old)
 
 
 class HttpTests(unittest.TestCase):
@@ -326,9 +375,10 @@ class HttpTests(unittest.TestCase):
             (Path(self.root) / name).unlink()
 
     def test_unknown_language_rejected(self):
+        before = sorted(p.name for p in Path(self.root).iterdir())
         self.assertEqual(self.request("/api/solution/2222?lang=java")[0], 400)
         self.assertEqual(self.request("/api/solution/2222?lang=java", {"code": "x"})[0], 400)
-        self.assertFalse((Path(self.root) / "2222.java").exists())
+        self.assertEqual(sorted(p.name for p in Path(self.root).iterdir()), before)
 
     def test_config_lists_languages(self):
         for gxx, run, reason in (("g++", True, ""), (None, False, "g++ 없음")):
@@ -382,6 +432,14 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"Origin": "https://evil.example"})[0], 403)
         self.assertEqual(self.request("/api/format", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)
         self.assertEqual(self.request("/api/config", headers={"Host": "evil.example"})[0], 403)
+
+    def test_page_sends_content_security_policy(self):
+        with urllib.request.urlopen(self.base + "/") as resp:
+            csp = resp.headers["Content-Security-Policy"]
+        self.assertIn("script-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net;", csp)
+        self.assertIn("object-src 'none'", csp)
+        with urllib.request.urlopen(self.base + "/api/config") as resp:
+            self.assertNotIn("Content-Security-Policy", resp.headers)
 
     def test_format_endpoint(self):
         with mock.patch.object(server, "find_formatter", return_value=None):
