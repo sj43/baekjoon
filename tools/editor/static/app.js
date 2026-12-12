@@ -8,8 +8,6 @@
   const LS_PROBLEM_W = "boj-editor:problem-w";
   const LS_PROBLEM_COLLAPSED = "boj-editor:problem-collapsed";
   const lsInputKey = (n) => `boj-editor:stdin:${n || "scratch"}`;
-  // Python keeps the original key so drafts saved before languages existed still restore.
-  const lsDraftKey = (n, lang) => (lang === "py" ? `boj-editor:draft:${n}` : `boj-editor:draft:${n}:${lang}`);
   const lsLangKey = (n) => `boj-editor:lang:${n}`; // language last picked for this problem
   const TAB_WIDTH = 4; // Python: indentation tabs become this many spaces
   const SUBMIT_URL = "https://www.acmicpc.net/submit/";
@@ -36,12 +34,19 @@
     samples: [],
     samplesLoading: false, // the current problem's samples are being fetched
     labels: [],
+    limits: null,      // /api/problem's per-language limits for the current problem
+    problemInfo: null, // the last /api/problem response for the current problem
     judged: null,      // {lang, code} of the last judge run where every sample passed
     busy: false,
   };
   const langInfo = (lang = state.lang) => state.langs[lang] || FALLBACK_LANGS.py;
   const fileName = (n = state.problem, lang = state.lang) => `${n}${langInfo(lang).ext}`;
-  const isPython = () => state.lang === "py";
+  // Languages with the same extension share one solution file and one draft (Python 3 and PyPy3: <n>.py).
+  const sameFile = (a, b) => langInfo(a).ext === langInfo(b).ext;
+  // Python keeps the original key so drafts saved before languages existed still restore.
+  const lsDraftKey = (n, lang) => (langInfo(lang).ext === ".py" ? `boj-editor:draft:${n}` : `boj-editor:draft:${n}:${lang}`);
+  const isPython = () => langInfo().ext === ".py";
+  const limitsFor = (lang = state.lang) => (state.limits && state.limits[lang]) || null;
   function defaultLang() {
     const lang = localStorage.getItem(LS_LANG);
     return lang && state.langs[lang] ? lang : "py";
@@ -333,14 +338,62 @@
     return dirty ? `${fileName()}의 저장하지 않은 수정은 임시 저장해 두었습니다.` : null;
   }
 
-  function resultChips(r) {
+  function resultChips(r, lang = state.lang) {
     if (r.compile_error) return [chip("컴파일 에러", "bad")];
     const chips = [];
     if (r.timed_out) chips.push(chip(`시간 초과 (${r.timeout_sec}s)`, "bad"));
     else if (r.output_exceeded) chips.push(chip("출력 초과", "bad"));
     else chips.push(chip(`exit ${r.exit_code}`, r.exit_code === 0 ? "ok" : "bad"));
-    chips.push(chip(`${r.elapsed_ms} ms`));
+    return chips.concat(usageChips(r, lang));
+  }
+
+  // ---------------------------------------------------------------- time & memory against BOJ limits
+  const fmtSec = (s) => `${+s.toFixed(3)}초`;
+  const fmtMb = (mb) => `${mb >= 10 ? Math.round(mb) : +mb.toFixed(1)} MB`;
+  const LOCAL_NOTE = "이 PC에서 잰 값이라 백준과 다를 수 있어요";
+
+  function usageChip(used, limit, usedText, limitText, lim) {
+    if (!limit) return el("span", { class: "chip", text: usedText, title: LOCAL_NOTE });
+    const pct = (used / limit) * 100;
+    const kind = pct > 100 ? "bad" : pct >= 50 ? "warn" : "";
+    const tip = [lim.rule, lim.note, LOCAL_NOTE].filter(Boolean).join(" · ");
+    return el("span", { class: `chip ${kind}`, text: `${usedText} / ${limitText} (${Math.round(pct)}%)`, title: tip });
+  }
+
+  // "312 ms / 5초 (6%)" and "24 MB / 544 MB (4%)": yellow from 50%, red over 100% of the language's limit.
+  function usageChips(r, lang = state.lang) {
+    const lim = limitsFor(lang);
+    const chips = [usageChip(r.elapsed_ms, lim && lim.time_sec ? lim.time_sec * 1000 : null,
+      `${r.elapsed_ms} ms`, lim && lim.time_sec ? fmtSec(lim.time_sec) : "", lim)];
+    if (r.peak_memory_kb != null) {
+      chips.push(usageChip(r.peak_memory_kb, lim && lim.memory_mb ? lim.memory_mb * 1024 : null,
+        fmtMb(r.peak_memory_kb / 1024), lim && lim.memory_mb ? fmtMb(lim.memory_mb) : "", lim));
+    }
     return chips;
+  }
+
+  // Python 3 that is slow against its limit: suggest PyPy3, which BOJ also accepts.
+  function showAdvice(results, lang) {
+    const box = $("advice");
+    const lim = limitsFor(lang);
+    const slow = results.some((r) => !r.compile_error
+      && (r.timed_out || (lim && lim.time_sec && r.elapsed_ms >= lim.time_sec * 500)));
+    if (lang !== "py" || !slow || lang !== state.lang) { hideAdvice(); return; }
+    const pypy = state.langs.pypy;
+    box.replaceChildren(
+      el("span", { text: "PyPy3로 내면 보통 훨씬 빨라요. 재귀가 깊으면 PyPy3가 오히려 느리거나 메모리 초과가 날 수 있어요." }),
+      pypy && pypy.run
+        ? el("button", { class: "small", type: "button", text: "PyPy3로 바꾸기", onclick: switchToPyPy })
+        : el("span", { class: "muted", text: pypy ? ` (${pypy.run_reason} — 설치 방법은 tools/editor/README.md)` : "" }));
+    box.hidden = false;
+  }
+
+  function hideAdvice() { $("advice").hidden = true; }
+
+  // Switch this problem to PyPy3 (the default language stays as the user picked it on the toolbar).
+  function switchToPyPy() {
+    if (state.problem) localStorage.setItem(lsLangKey(state.problem), "pypy");
+    switchLanguage("pypy");
   }
 
   // ---------------------------------------------------------------- run
@@ -348,18 +401,21 @@
     if (state.busy || !langInfo().run) return;
     // Busy before the auto-save await, so a repeated shortcut cannot start a second run.
     setBusy(true, "실행 중…");
+    hideAdvice();
+    const lang = state.lang;
     try {
       fixIndentTabs("실행");
       await flushAutoSave();
       switchTab("io");
       $("stdout").textContent = "";
       $("stderr-wrap").hidden = true;
-      const r = await api("/api/run", { code: editor.get(), input: $("stdin").value, lang: state.lang });
+      const r = await api("/api/run", { code: editor.get(), input: $("stdin").value, lang });
       $("stdout").textContent = r.stdout;
       $("stderr").textContent = r.stderr;
       $("stderr-label").textContent = r.compile_error ? "컴파일 에러" : "에러 (stderr)";
       $("stderr-wrap").hidden = !r.stderr;
-      setRunStatus(resultChips(r));
+      setRunStatus(resultChips(r, lang));
+      showAdvice([r], lang);
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
     } finally {
@@ -370,6 +426,7 @@
   async function runJudge() {
     if (state.busy || !state.problem || !state.samples.length || !langInfo().run) return;
     setBusy(true, "채점 중…");
+    hideAdvice();
     // A result only belongs to the problem, language and samples it was judged against.
     const problem = state.problem;
     const lang = state.lang;
@@ -388,13 +445,14 @@
         notify("채점하는 동안 문제, 언어나 예제가 바뀌어 결과를 표시하지 않았습니다.");
         return;
       }
-      renderSamples(data.results);
+      renderSamples(data.results, lang);
       const all = data.passed === data.total;
       const ce = data.results.length && data.results[0].status === "CE";
       $("judge-summary").replaceChildren(
         el("span", { class: `verdict ${ce ? "CE" : all ? "AC" : "WA"}`, text: ce ? "컴파일 에러" : all ? "맞았습니다!!" : "틀렸습니다" }),
-        ` 예제 ${data.passed} / ${data.total} 통과${spjNote()}`);
+        ` 예제 ${data.passed} / ${data.total} 통과${spjNote()}`, ...maxUsage(data.results, lang));
       setRunStatus(chip(ce ? "컴파일 에러" : `예제 ${data.passed}/${data.total}`, all ? "ok" : "bad"));
+      showAdvice(data.results, lang);
       if (all) state.judged = { problem, lang, code };
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
@@ -516,13 +574,31 @@
 
   const spjNote = () => (state.labels.includes(SPECIAL_JUDGE) ? " · 출력이 달라도 맞을 수 있는 문제예요" : "");
 
+  // " · 최대 312 ms / 5초 (6%) 24 MB / 544 MB (4%)" for a judge run.
+  function maxUsage(results, lang) {
+    const ran = results.filter((r) => !r.compile_error);
+    if (!ran.length) return [];
+    const mems = ran.map((r) => r.peak_memory_kb).filter((m) => m != null);
+    const worst = { elapsed_ms: Math.max(...ran.map((r) => r.elapsed_ms)), peak_memory_kb: mems.length ? Math.max(...mems) : null };
+    return [" · 최대 ", ...usageChips(worst, lang)];
+  }
+
+  // Forget verdicts that belonged to other code (another language, edited tests, ...).
+  function clearVerdicts() {
+    hideAdvice();
+    renderSamples();
+    if (state.samples.length) {
+      $("judge-summary").textContent = `예제 ${state.samples.length}개 — Ctrl+Shift+Enter로 채점${spjNote()}`;
+    }
+  }
+
   function useSampleInput(text) {
     $("stdin").value = text;
     persistInput();
     switchTab("io");
   }
 
-  function renderSamples(results) {
+  function renderSamples(results, lang = state.lang) {
     const box = $("samples");
     box.replaceChildren();
     $("sample-count").textContent = state.samples.length ? `(${state.samples.length})` : "";
@@ -531,12 +607,13 @@
       box.append(el("div", { class: "compile-error" },
         el("div", { class: "field-label err", text: "컴파일 에러" }), el("pre", { class: "err", text: ce.stderr })));
     }
+    const sampleResults = (results || []).filter((r) => (r.kind || "sample") === "sample");
     state.samples.forEach((s, i) => {
-      const r = results && results[i];
+      const r = sampleResults[i];
       const head = el("div", { class: "sample-head" },
         el("span", { class: "title", text: `예제 ${i + 1}` }),
         r ? el("span", { class: `verdict ${r.status}`, text: r.verdict }) : null,
-        r && !ce ? chip(`${r.elapsed_ms} ms`) : null,
+        ...(r && !ce ? usageChips(r, lang) : []),
         el("span", { class: "spacer" }),
         el("button", {
           class: "small", text: "입력에 넣기", title: "이 예제 입력을 입력 탭에 복사",
@@ -601,10 +678,23 @@
     link.href = `${PROBLEM_URL}${n}`;
     link.title = "acmicpc.net에서 원문 보기";
     link.textContent = p && p.title ? `${n}번: ${p.title}` : `${n}번 문제`;
-    $("problem-limits").textContent = p
-      ? [p.time_limit && `시간 ${p.time_limit}`, p.memory_limit && `메모리 ${p.memory_limit}`].filter(Boolean).join(" · ")
-      : "";
+    renderLimitsLine();
     $("problem-labels").replaceChildren(...((p && p.labels) || []).map((l) => el("span", { class: "badge", text: l })));
+  }
+
+  // "시간 1 초 (Python 3: 5초) · 메모리 256 MB (Python 3: 544 MB)" for the current language.
+  function renderLimitsLine() {
+    const p = state.problemInfo && state.problemInfo.number === state.problem ? state.problemInfo : null;
+    const box = $("problem-limits");
+    if (!p) { box.textContent = ""; box.title = ""; return; }
+    const lim = limitsFor();
+    const name = langInfo().name;
+    const extra = (value, base, fmt) => (lim && value != null && value !== base ? ` (${name}: ${fmt(value)})` : "");
+    box.textContent = [
+      p.time_limit && `시간 ${p.time_limit}${extra(lim && lim.time_sec, lim && lim.base_time_sec, fmtSec)}`,
+      p.memory_limit && `메모리 ${p.memory_limit}${extra(lim && lim.memory_mb, lim && lim.base_memory_mb, fmtMb)}`,
+    ].filter(Boolean).join(" · ");
+    box.title = lim ? [lim.rule, lim.note].filter(Boolean).join(" · ") : "";
   }
 
   function paneMessage(text, cls = "pane-empty") {
@@ -662,6 +752,11 @@
     state.samplesLoading = true;
     state.judged = null;
     state.labels = [];
+    hideAdvice();
+    if (!refresh) {
+      state.limits = null;
+      state.problemInfo = null;
+    }
     renderSamples();
     setBusy(state.busy);
     $("refresh-samples").hidden = false;
@@ -678,6 +773,8 @@
       state.samples = p.samples || [];
       state.judged = null;
       state.labels = p.labels || [];
+      state.limits = p.limits || null;
+      state.problemInfo = { ...p, number: n };
       renderProblem(n, p);
       renderSamples();
       $("judge-summary").textContent = (p.error
@@ -729,6 +826,7 @@
     $("judge").title = info.run ? "예제 전체 채점 (Ctrl+Shift+Enter)" : runHelp;
     $("format").disabled = !info.format || formatting;
     $("format").title = info.format ? "코드 정렬 (Shift+Alt+F)" : info.format_reason;
+    renderLimitsLine();
     setBusy(state.busy);
   }
 
@@ -738,9 +836,10 @@
       if (Array.isArray(c.languages) && c.languages.length) {
         state.langs = Object.fromEntries(c.languages.map((l) => [l.key, l]));
       }
-      const cpp = state.langs.cpp;
+      const { cpp, pypy } = state.langs;
       $("footer").textContent = [
         `Python ${c.python_version}`,
+        pypy && `PyPy ${pypy.run ? "사용 가능" : "없음"}`,
         cpp && `g++ ${cpp.run ? "사용 가능" : "없음"}`,
         `시간 제한 ${c.timeout}s`,
         `저장 위치 ${c.root}`,
@@ -753,21 +852,24 @@
     applyLanguageUi();
   }
 
-  // Which language to open a problem in: the only language it has a file in; else (both or
-  // none) the language last picked for it, then the default language.
+  // Which language to open a problem in. Files count once per extension: if the problem has a file
+  // in only one, use it; with several, the one last picked for this problem, then the default.
+  // A .py file opens in the Python flavour last picked for the problem, else the default's, else Python 3.
   async function chooseSolution(n) {
     const def = defaultLang();
     let sol = await api(`/api/solution/${n}?lang=${def}`);
     const have = [...(sol.exists ? [def] : []), ...(sol.others || [])].filter((l) => state.langs[l]);
+    const last = state.langs[localStorage.getItem(lsLangKey(n))] ? localStorage.getItem(lsLangKey(n)) : null;
+    const flavour = (l) => [last, def].find((x) => x && sameFile(x, l)) || l;
     let lang = def;
     if (have.length === 1) {
-      lang = have[0];
+      lang = flavour(have[0]);
     } else if (have.length > 1) {
-      const last = localStorage.getItem(lsLangKey(n));
-      lang = have.includes(last) ? last : have.includes(def) ? def : have[0];
+      lang = (last && have.some((l) => sameFile(l, last))) ? last
+        : have.some((l) => sameFile(l, def)) ? def : flavour(have[0]);
     }
-    if (lang !== sol.lang) sol = await api(`/api/solution/${n}?lang=${lang}`);
-    return sol;
+    if (!sameFile(lang, sol.lang)) sol = await api(`/api/solution/${n}?lang=${lang}`);
+    return { ...sol, lang };
   }
 
   // Show a solution file (or its unsaved draft) in the editor.
@@ -777,7 +879,7 @@
     const restored = draft !== null && draft !== sol.code;
     let text = restored ? draft : sol.code;
     let detabbed = 0;
-    if (lang === "py") {
+    if (langInfo(lang).ext === ".py") {
       const converted = detabText(text);
       text = converted.text;
       detabbed = converted.lines;
@@ -808,6 +910,15 @@
 
   async function switchLanguage(lang) {
     if (lang === state.lang) return;
+    if (state.problem && sameFile(lang, state.lang)) {
+      // Python 3 <-> PyPy3: same file, same buffer and draft; only the runner (and limits) change.
+      state.lang = lang;
+      state.judged = null;
+      applyLanguageUi();
+      clearVerdicts();
+      updateSaveState();
+      return;
+    }
     if (!state.problem) {
       // Scratch buffer: swap in the new template only if the old one is untouched.
       const untouched = !isDirty();
@@ -838,10 +949,7 @@
       const note = stashEdits();
       applySolution(n, sol, note ? [note] : []);
       // The other language's verdicts don't belong to this solution.
-      renderSamples();
-      if (state.samples.length) {
-        $("judge-summary").textContent = `예제 ${state.samples.length}개 — Ctrl+Shift+Enter로 채점${spjNote()}`;
-      }
+      clearVerdicts();
     } finally {
       $("language").disabled = false;
     }
@@ -908,7 +1016,8 @@
   }
 
   async function doSave({ n, lang }, { auto = false } = {}) {
-    if (n !== state.problem || lang !== state.lang) return false;
+    // Python 3 and PyPy3 write the same file, so a switch between them doesn't cancel a save.
+    if (n !== state.problem || !sameFile(lang, state.lang)) return false;
     if (auto && !isDirty()) return true;
     fixIndentTabs(auto ? "자동 저장" : "저장");
     const code = editor.get();
@@ -921,7 +1030,7 @@
       if (!auto) setRunStatus(chip(`저장 실패: ${e.message}`, "bad"));
       return false;
     }
-    if (n !== state.problem || lang !== state.lang) return true;
+    if (n !== state.problem || !sameFile(lang, state.lang)) return true;
     state.savedCode = code;
     state.fileExists = true;
     if (!isDirty()) localStorage.removeItem(lsDraftKey(n, lang));
