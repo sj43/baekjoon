@@ -34,8 +34,11 @@ def clean_url(url, base_url=BASE_URL):
     url = _URL_JUNK_RE.sub("", url or "")
     if not url:
         return None
-    absolute = urljoin(base_url, url)
-    parts = urlsplit(absolute)
+    try:
+        absolute = urljoin(base_url, url)
+        parts = urlsplit(absolute)
+    except ValueError:  # e.g. an unclosed IPv6 bracket: drop this link, not the whole statement
+        return None
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
         return None
     return absolute

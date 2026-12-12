@@ -85,6 +85,10 @@ class SanitizeTests(unittest.TestCase):
         self.assertEqual(statement.sanitize_html("<td colspan=\"2\" rowspan=\"x\">a &lt;b&gt; &amp;</td></i><ul><li>x"),
                          '<td colspan="2">a &lt;b&gt; &amp;</td><ul><li>x</li></ul>')
 
+    def test_malformed_url_drops_only_that_link(self):
+        self.assertIsNone(statement.clean_url("http://[::1/x"))
+        self.assertEqual(statement.sanitize_html('<p><a href="http://[bad/">a</a><img src="//[x">b</p>'), "<p>ab</p>")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@
   const TAB_WIDTH = 4; // Python: indentation tabs become this many spaces
   const SUBMIT_URL = "https://www.acmicpc.net/submit/";
   const PROBLEM_URL = "https://www.acmicpc.net/problem/";
-  const MATHJAX_URL = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js";
+  const MATHJAX_URL = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-chtml.js";
   const SPECIAL_JUDGE = "스페셜 저지";
 
   // Used until /api/config answers (or when it cannot be reached).
@@ -324,10 +324,12 @@
     draftTimer = setTimeout(writeDraftNow, 300);
   }
   // Keep the current buffer's unsaved edits as a draft before the editor shows other code.
+  // A clean buffer still flushes, so a pending draft of an undone edit is removed now.
   function stashEdits() {
-    if (!state.problem || !isDirty()) return null;
+    if (!state.problem) return null;
+    const dirty = isDirty();
     writeDraftNow();
-    return `${fileName()}의 저장하지 않은 수정은 임시 저장해 두었습니다.`;
+    return dirty ? `${fileName()}의 저장하지 않은 수정은 임시 저장해 두었습니다.` : null;
   }
 
   function resultChips(r) {
@@ -343,13 +345,14 @@
   // ---------------------------------------------------------------- run
   async function runCustom() {
     if (state.busy || !langInfo().run) return;
-    fixIndentTabs("실행");
-    await flushAutoSave();
-    switchTab("io");
+    // Busy before the auto-save await, so a repeated shortcut cannot start a second run.
     setBusy(true, "실행 중…");
-    $("stdout").textContent = "";
-    $("stderr-wrap").hidden = true;
     try {
+      fixIndentTabs("실행");
+      await flushAutoSave();
+      switchTab("io");
+      $("stdout").textContent = "";
+      $("stderr-wrap").hidden = true;
       const r = await api("/api/run", { code: editor.get(), input: $("stdin").value, lang: state.lang });
       $("stdout").textContent = r.stdout;
       $("stderr").textContent = r.stderr;
@@ -365,16 +368,25 @@
 
   async function runJudge() {
     if (state.busy || !state.problem || !state.samples.length || !langInfo().run) return;
-    fixIndentTabs("채점");
-    await flushAutoSave();
-    switchTab("samples");
     setBusy(true, "채점 중…");
-    renderSamples();
-    const code = editor.get();
+    // A result only belongs to the problem, language and samples it was judged against.
+    const problem = state.problem;
     const lang = state.lang;
-    state.judged = null;
+    const samples = state.samples;
+    const current = () => problem === state.problem && lang === state.lang && samples === state.samples;
     try {
-      const data = await api("/api/judge", { code, problem: state.problem, lang });
+      fixIndentTabs("채점");
+      await flushAutoSave();
+      if (!current()) return;
+      switchTab("samples");
+      renderSamples();
+      const code = editor.get();
+      state.judged = null;
+      const data = await api("/api/judge", { code, problem, lang });
+      if (!current()) {
+        notify("채점하는 동안 문제, 언어나 예제가 바뀌어 결과를 표시하지 않았습니다.");
+        return;
+      }
       renderSamples(data.results);
       const all = data.passed === data.total;
       const ce = data.results.length && data.results[0].status === "CE";
@@ -382,7 +394,7 @@
         el("span", { class: `verdict ${ce ? "CE" : all ? "AC" : "WA"}`, text: ce ? "컴파일 에러" : all ? "맞았습니다!!" : "틀렸습니다" }),
         ` 예제 ${data.passed} / ${data.total} 통과${spjNote()}`);
       setRunStatus(chip(ce ? "컴파일 에러" : `예제 ${data.passed}/${data.total}`, all ? "ok" : "bad"));
-      if (all && lang === state.lang) state.judged = { lang, code };
+      if (all) state.judged = { problem, lang, code };
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
     } finally {
@@ -423,14 +435,19 @@
   async function submitSolution() {
     if (!state.problem || state.busy) return;
     const n = state.problem;
-    const info = langInfo();
+    const lang = state.lang;
     if ((isDirty() || !state.fileExists) && !(await save())) {
       notify("저장하지 못해 제출을 멈췄습니다.");
       return;
     }
-    if (n !== state.problem) return;
+    if (n !== state.problem || lang !== state.lang) return;
+    if (isDirty()) {
+      notify("저장하는 동안 코드가 바뀌어 제출을 멈췄습니다. 다시 제출을 누르세요.");
+      return;
+    }
+    const info = langInfo();
     const code = editor.get();
-    const passed = state.judged && state.judged.lang === state.lang && state.judged.code === code;
+    const passed = state.judged && state.judged.problem === n && state.judged.lang === lang && state.judged.code === code;
     if (state.samples.length && !passed) {
       const ok = await showDialog("제출", [
         el("p", { text: "예제를 아직 통과하지 않았어요. 그래도 제출할까요?" }),
@@ -541,12 +558,18 @@
   function loadMathJax() {
     if (mathJaxReady) return mathJaxReady;
     window.MathJax = {
+      // Statements come from acmicpc.net: the safe filter keeps \href, \style and \cssId
+      // from adding javascript: links, page-covering styles or ids that shadow our controls.
+      loader: { load: ["ui/safe"] },
       tex: {
         inlineMath: [["$", "$"], ["\\(", "\\)"]],
         displayMath: [["$$", "$$"], ["\\[", "\\]"]],
         processEscapes: true,
       },
-      options: { ignoreHtmlClass: "mathjax_ignore" },
+      options: {
+        ignoreHtmlClass: "mathjax_ignore",
+        safeOptions: { safeProtocols: { http: true, https: true, file: false, javascript: false, data: false } },
+      },
       startup: { typeset: false },
     };
     mathJaxReady = new Promise((resolve, reject) => {
@@ -674,30 +697,13 @@
   }
 
   function initProblemPane() {
-    const saved = localStorage.getItem(LS_PROBLEM_W);
-    if (saved) document.documentElement.style.setProperty("--problem-w", saved);
+    makeSplitter($("problem-splitter"), $("layout"), LS_PROBLEM_W, "--problem-w", (ev, box) => {
+      const w = Math.min(Math.max(ev.clientX - box.left, 220), box.width - 320);
+      return `${((w / box.width) * 100).toFixed(1)}%`;
+    });
     setProblemCollapsed(localStorage.getItem(LS_PROBLEM_COLLAPSED) === "1", false);
     $("problem-collapse").addEventListener("click", () => setProblemCollapsed(true));
     $("problem-expand").addEventListener("click", () => setProblemCollapsed(false));
-    const splitter = $("problem-splitter");
-    splitter.addEventListener("pointerdown", (e) => {
-      e.preventDefault();
-      splitter.setPointerCapture(e.pointerId);
-      splitter.classList.add("dragging");
-      const box = $("layout").getBoundingClientRect();
-      const move = (ev) => {
-        const w = Math.min(Math.max(ev.clientX - box.left, 220), box.width - 320);
-        document.documentElement.style.setProperty("--problem-w", `${((w / box.width) * 100).toFixed(1)}%`);
-        editor.refresh();
-      };
-      const up = () => {
-        splitter.classList.remove("dragging");
-        splitter.removeEventListener("pointermove", move);
-        localStorage.setItem(LS_PROBLEM_W, getComputedStyle(document.documentElement).getPropertyValue("--problem-w").trim());
-      };
-      splitter.addEventListener("pointermove", move);
-      splitter.addEventListener("pointerup", up, { once: true });
-    });
   }
 
   // ---------------------------------------------------------------- languages
@@ -836,6 +842,17 @@
       return;
     }
     if (n === state.problem) { loadProblemInfo(n); return; }
+    // Scratch code has no file or draft to come back from, so opening a problem would lose it.
+    if (!state.problem && isDirty()) {
+      const discard = await showDialog("임시 코드 버리기", [
+        el("p", { text: "문제를 열면 지금 작성한 임시 코드가 사라집니다. 버리고 문제를 열까요?" }),
+        el("p", { class: "muted", text: "코드를 남기려면 취소한 뒤 복사해 두세요." }),
+      ], "버리고 열기");
+      if (!discard) {
+        $("problem").value = state.problem;
+        return;
+      }
+    }
     await flushAutoSave();
     let sol;
     try {
@@ -1009,23 +1026,25 @@
   }
 
   // ---------------------------------------------------------------- splitter
-  function initSplitter() {
-    const splitter = $("splitter");
-    const saved = localStorage.getItem(LS_PANEL);
-    if (saved) document.documentElement.style.setProperty("--panel-h", saved);
+  // Drag `splitter` to resize: `compute(ev, box)` turns the pointer position (box = the container's
+  // rectangle when the drag started) into the value of the CSS variable `cssVar`, kept under `storeKey`.
+  function makeSplitter(splitter, container, storeKey, cssVar, compute) {
+    const root = document.documentElement;
+    const saved = localStorage.getItem(storeKey);
+    if (saved) root.style.setProperty(cssVar, saved);
     splitter.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
       splitter.setPointerCapture(e.pointerId);
       splitter.classList.add("dragging");
-      const work = $("work").getBoundingClientRect();
+      const box = container.getBoundingClientRect();
       const move = (ev) => {
-        const h = Math.min(Math.max(work.bottom - ev.clientY, 90), work.height - 120);
-        document.documentElement.style.setProperty("--panel-h", `${h}px`);
+        root.style.setProperty(cssVar, compute(ev, box));
         editor.refresh();
       };
       const up = () => {
         splitter.classList.remove("dragging");
         splitter.removeEventListener("pointermove", move);
-        localStorage.setItem(LS_PANEL, getComputedStyle(document.documentElement).getPropertyValue("--panel-h").trim());
+        localStorage.setItem(storeKey, getComputedStyle(root).getPropertyValue(cssVar).trim());
       };
       splitter.addEventListener("pointermove", move);
       splitter.addEventListener("pointerup", up, { once: true });
@@ -1070,7 +1089,8 @@
   });
   // No beforeunload prompt: unsaved edits are restored from the localStorage draft,
   // and the prompt can freeze embedded browser panels.
-  initSplitter();
+  makeSplitter($("splitter"), $("work"), LS_PANEL, "--panel-h",
+    (ev, box) => `${Math.min(Math.max(box.bottom - ev.clientY, 90), box.height - 120)}px`);
   initProblemPane();
   applyLanguageUi();
   updateSaveState();

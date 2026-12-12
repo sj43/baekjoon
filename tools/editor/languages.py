@@ -1,7 +1,12 @@
 """Languages the editor can write, run, format and submit.
 
-Add a language here (plus how to build it in server.build and format it in
-server.find_formatter) and the page picks it up from /api/config.
+The page reads this table from /api/config, but a new language also needs code in:
+- server.py: `build` (how to compile and run it), `find_formatter` and `FORMATTER_NAMES`
+  (how to format it; `language_list` raises KeyError without a name), and the run check
+  in `language_list` (which tool it needs);
+- static/app.js: the per-language branches (`lsDraftKey`, `FALLBACK_LANGS`, `isPython()`
+  and its callers, the detab in `applySolution`, and the g++ note in `loadConfig`'s footer);
+- readme.py and gitops.py (see the comment on LANGUAGES).
 """
 
 PY_STARTER = (
@@ -30,6 +35,8 @@ CPP_STARTER = (
 )
 
 # boj_id: the language number on acmicpc.net (https://www.acmicpc.net/help/language)
+# Update together: readme.py (SOLUTION_RE, LANGS, LANG_ORDER) and gitops.py (SOLUTION_RE) keep their
+# own lists of solution extensions, so the README table and Commit & push ignore a language missing there.
 LANGUAGES = {
     "py": {"name": "Python 3", "boj_id": 28, "ext": ".py", "starter": PY_STARTER,
            "mode": "python", "indent": 4},

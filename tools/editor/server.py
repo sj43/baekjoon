@@ -1,4 +1,4 @@
-"""Local Python 3 code editor / runner for Baekjoon practice.
+"""Local code editor / runner for Baekjoon practice (Python 3 and C++17).
 
 Start:  python tools/editor/server.py [--root PATH] [--port 8765]
 Then open http://127.0.0.1:8765/ in a browser.
@@ -137,6 +137,7 @@ if os.name == "nt":
     # Windows' default ~2 MB stack crashes deep recursion that passes on BOJ; reserve 256 MB.
     CPP_FLAGS.append("-Wl,--stack,268435456")
 COMPILE_TIMEOUT = 60
+COMPILE_TRUNCATED = "\n… (컴파일 메시지가 너무 길어 뒷부분을 생략했습니다)"
 
 
 @dataclass
@@ -181,6 +182,8 @@ def _compile(b, code, gxx):
     if proc.returncode == 0:
         return None
     text = _strip_workdir(out.decode("utf-8", errors="replace").replace("\r\n", "\n"), b.workdir).strip()
+    if len(text) > CONFIG["stderr_limit"]:
+        text = text[:CONFIG["stderr_limit"]] + COMPILE_TRUNCATED
     return text or f"g++ 실패 (exit {proc.returncode})"
 
 
@@ -472,8 +475,12 @@ def get_problem(number, refresh=False, fetch=None, need_statement=True):
 
     info.update({"number": number, "url": url, "version": CACHE_VERSION})
     if not info["title"] and not info["samples"]:
+        if stale:
+            return stale
         info["error"] = "페이지에서 문제 정보를 찾지 못했습니다."
         return info
+    if stale and stale.get("samples") and not info["samples"]:
+        return stale  # never trade samples already on disk for a page that lost them
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -534,24 +541,14 @@ def save_solution(number, code, lang="py"):
     return {"number": number, "lang": languages.get(lang), "saved": True, "path": str(path)}
 
 
-def tool_status(lang):
-    """(run available, reason, format available, reason) for a language on this machine."""
-    if lang == "py":
-        run_ok, run_reason = True, ""
-    else:
-        run_ok, run_reason = (True, "") if CONFIG.get("gxx") else (False, "g++ 없음")
-    fmt_ok = find_formatter(lang) is not None
-    fmt_reason = "" if fmt_ok else f"{FORMATTER_NAMES[lang]} 없음: {FORMATTER_INSTALL}"
-    return run_ok, run_reason, fmt_ok, fmt_reason
-
-
 def language_list():
+    """Each language's table entry plus whether it can run and be formatted on this machine."""
     out = []
     for key, spec in languages.LANGUAGES.items():
-        run_ok, run_reason, fmt_ok, fmt_reason = tool_status(key)
-        out.append({"key": key, "name": spec["name"], "boj_id": spec["boj_id"], "ext": spec["ext"],
-                    "mode": spec["mode"], "indent": spec["indent"], "starter": spec["starter"],
-                    "run": run_ok, "run_reason": run_reason, "format": fmt_ok, "format_reason": fmt_reason})
+        run_ok = key == "py" or bool(CONFIG.get("gxx"))
+        fmt_ok = find_formatter(key) is not None
+        out.append({"key": key, **spec, "run": run_ok, "run_reason": "" if run_ok else "g++ 없음",
+                    "format": fmt_ok, "format_reason": "" if fmt_ok else _formatter_missing(key)})
     return out
 
 
@@ -562,6 +559,10 @@ def language_list():
 FORMATTER_NAMES = {"py": "ruff", "cpp": "clang-format"}
 FORMATTER_INSTALL = "pip install ruff clang-format"
 FORMAT_TIMEOUT = 20
+
+
+def _formatter_missing(lang):
+    return f"{FORMATTER_NAMES[lang]} 없음: {FORMATTER_INSTALL}"
 
 
 def _find_clang_format():
@@ -593,7 +594,7 @@ def format_code(code, lang):
     lang = languages.get(lang)
     argv = find_formatter(lang)
     if not argv:
-        return {"error": f"{FORMATTER_NAMES[lang]} 없음: {FORMATTER_INSTALL}"}
+        return {"error": _formatter_missing(lang)}
     try:
         r = subprocess.run(argv, input=code.encode("utf-8"), capture_output=True, timeout=FORMAT_TIMEOUT,
                            cwd=tempfile.gettempdir())
@@ -751,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
             number = str(data.get("problem", ""))
             if not PROBLEM_RE.match(number):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
-            problem = get_problem(number)
+            problem = get_problem(number, need_statement=False)
             if not problem.get("samples"):
                 return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
             results = judge(code, problem["samples"], lang=lang)
@@ -786,7 +787,8 @@ def main(argv=None):
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--python", default=sys.executable, help="Python 3 interpreter used to run code")
-    ap.add_argument("--gxx", default=None, help="g++ used to compile C++ (default: PATH, then winget's WinLibs)")
+    ap.add_argument("--gxx", default=None,
+                    help="g++ used to compile C++ (default: PATH, then C:\\WinLibs\\mingw64\\bin, then winget's WinLibs)")
     ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
     args = ap.parse_args(argv)

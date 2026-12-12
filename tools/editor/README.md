@@ -79,6 +79,8 @@ The footer shows whether `g++` was found. When a tool is missing, its buttons ar
   `g++ Main.cc -o Main.exe -O2 -Wall -lm -static -std=gnu++17 -DONLINE_JUDGE -DBOJ`, plus
   `-Wl,--stack,268435456` locally. Windows' default ~2 MB stack would otherwise crash deep recursion that passes
   on BOJ. Compiling has a 60-second limit, and compiler errors show as 컴파일 에러.
+  - The 256 MB stack is Windows-only. On Linux or macOS, raise the stack in the shell before starting the server,
+    for example `ulimit -s unlimited` (macOS allows at most `ulimit -s 65532`).
 - **✓ 채점** (`Ctrl+Shift+Enter`) runs every sample and compares output the way BOJ does, ignoring trailing
   spaces and trailing blank lines. C++ is compiled once and only run time is measured. Each sample shows
   맞았습니다!!, 틀렸습니다, 런타임 에러, 시간 초과, 출력 초과, or 컴파일 에러. Failed samples show the actual
@@ -102,7 +104,8 @@ The footer shows whether `g++` was found. When a tool is missing, its buttons ar
   paste or open a file and again before Run/Judge/Save, so mixed tabs and spaces never cause a `TabError`. C++
   files are left as they are.
 - Unsaved edits are kept as a per-language draft in the browser. Reloading the page, switching language, or
-  switching problems never loses them; they come back when you reopen that problem and language.
+  switching problems never loses them; they come back when you reopen that problem and language. Code typed before
+  any problem is loaded has no draft, so opening a problem asks before replacing it.
 - **자동 저장** (on by default; the checkbox setting is remembered) saves 2 seconds after you stop typing, and also
   before Run, Judge, and switching problems or languages. It uses the same save as `Ctrl+S`. The status next to the
   checkbox shows 저장 중…, 자동 저장됨 with the time, or the error. A failed save leaves the file unchanged.
@@ -114,7 +117,8 @@ The footer shows whether `g++` was found. When a tool is missing, its buttons ar
   Nothing is forced, reset, or stashed. The `--root` folder must be the top of a git repo on `main`.
 - To regenerate the README table by hand: `python tools\editor\readme.py`.
 
-Runs use a temporary directory, UTF-8 I/O, a time limit, and an output limit (2 MB stdout, 256 KB stderr).
+Runs use a temporary directory, UTF-8 I/O, a time limit, and an output limit (2 MB stdout, 256 KB stderr;
+compiler messages are cut at the stderr limit too).
 The server only accepts requests from local pages.
 
 ## Tests
@@ -123,5 +127,5 @@ The server only accepts requests from local pages.
 python -m unittest discover -s tools\editor -p "test_*.py"
 ```
 
-The C++ tests (`CppTests`) are skipped when `g++` is not found, and the formatter tests are skipped when `ruff` or
-`clang-format` is missing. Everything else runs with the standard library only.
+The C++ tests (`CppTests`) are skipped when `g++` is not found (the deep-recursion test also needs Windows), and the
+formatter tests are skipped when `ruff` or `clang-format` is missing. Everything else runs with the standard library only.
