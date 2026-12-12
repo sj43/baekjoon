@@ -130,6 +130,54 @@ CPP_ECHO = ('#include <bits/stdc++.h>\nusing namespace std;\nint main(){string s
             'while(getline(cin,s)) t+=s+"\\n"; cout<<t<<"한글\\n";}\n')
 
 
+class LimitTests(unittest.TestCase):
+    def pair(self, lim):
+        return lim["time_sec"], lim["memory_mb"]
+
+    def test_boj_language_rules(self):
+        self.assertEqual(self.pair(server.effective_limits("1 초", "256 MB", "py")), (5.0, 544.0))
+        self.assertEqual(self.pair(server.effective_limits("1 초", "256 MB", "pypy")), (5.0, 640.0))
+        self.assertEqual(self.pair(server.effective_limits("1 초", "256 MB", "cpp")), (1.0, 256.0))
+        lim = server.effective_limits("1 초", "256 MB", "py")
+        self.assertEqual((lim["base_time_sec"], lim["base_memory_mb"], lim["note"]), (1.0, 256.0, ""))
+        self.assertIn("×3+2", lim["rule"])
+
+    def test_no_extra_time_or_memory(self):
+        lim = server.effective_limits("2 초 (추가 시간 없음)", "128 MB (추가 메모리 없음)", "py")
+        self.assertEqual(self.pair(lim), (2.0, 128.0))
+        self.assertIn("추가 시간 없음", lim["rule"])
+        self.assertEqual(self.pair(server.effective_limits("2 초 (추가 시간 없음)", "128 MB", "pypy")), (2.0, 384.0))
+
+    def test_see_below_keeps_rule_and_adds_note(self):
+        lim = server.effective_limits("0.1 초 (하단 참고)", "128 MB", "py")
+        self.assertAlmostEqual(lim["time_sec"], 2.3)
+        self.assertEqual(lim["note"], "문제의 제한 섹션을 확인하세요")
+
+    def test_unreadable_cells(self):
+        lim = server.effective_limits("", "", "py")
+        self.assertEqual(self.pair(lim), (None, None))
+        self.assertEqual(self.pair(server.effective_limits("?", "MB", "cpp")), (None, None))
+
+    def test_problem_limits_cover_every_language(self):
+        limits = server.problem_limits({"time_limit": "1 초", "memory_limit": "256 MB"})
+        self.assertEqual(set(limits), set(server.languages.LANGUAGES))
+        self.assertEqual(self.pair(server.problem_limits({})["py"]), (None, None))
+
+
+class MemoryTests(unittest.TestCase):
+    def test_peak_memory_of_a_50_mb_buffer(self):
+        r = server.run_code("x = bytearray(50 * 1024 * 1024)\nx[::4096] = b'1' * len(x[::4096])\n", "")
+        if r["peak_memory_kb"] is None:
+            self.skipTest("peak memory not measurable here")
+        self.assertGreater(r["peak_memory_kb"], 40 * 1024)
+        small = server.run_code("print(1)\n", "")
+        self.assertLess(small["peak_memory_kb"], r["peak_memory_kb"])
+
+    def test_compile_failure_has_no_memory(self):
+        with mock.patch.dict(server.CONFIG, {"gxx": None}):
+            self.assertIsNone(server.run_code("int main(){}\n", "", lang="cpp")["peak_memory_kb"])
+
+
 class FindGxxTests(unittest.TestCase):
     def test_finds_winget_install_when_not_on_path(self):
         tmp = tempfile.mkdtemp()
@@ -460,6 +508,19 @@ class HttpTests(unittest.TestCase):
             status, data = self.request("/api/judge", {"code": CPP_ECHO, "problem": "1000", "lang": "cpp"})
             self.assertEqual((status, [r["status"] for r in data["results"]]), (200, ["CE"]))
         fetch.assert_not_called()
+
+    def test_problem_response_has_limits(self):
+        cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache, ignore_errors=True)
+        info = {"number": "1001", "url": "u", "title": "A-B", "time_limit": "2 초", "memory_limit": "128 MB",
+                "samples": [], "labels": [], "sections": [], "version": server.CACHE_VERSION}
+        (Path(cache) / "problem-1001.json").write_text(json.dumps(info), encoding="utf-8")
+        with mock.patch.dict(server.CONFIG, {"cache_dir": Path(cache)}):
+            status, data = self.request("/api/problem/1001")
+        self.assertEqual(status, 200)
+        self.assertEqual((data["limits"]["py"]["time_sec"], data["limits"]["pypy"]["memory_mb"]), (8.0, 384.0))
+        self.assertEqual(data["limits"]["cpp"]["time_sec"], 2.0)
+        self.assertNotIn("limits", json.loads((Path(cache) / "problem-1001.json").read_text(encoding="utf-8")))
 
     def test_rejects_cross_site_requests(self):
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)

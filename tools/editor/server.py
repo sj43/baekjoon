@@ -7,6 +7,7 @@ Only the Python standard library is used.
 """
 
 import argparse
+import ctypes
 import importlib.util
 import json
 import os
@@ -132,6 +133,59 @@ class _Sink(list):
     overflow = False
 
 
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    try:
+        _psapi = ctypes.WinDLL("psapi")
+        _psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters),
+                                                wintypes.DWORD]
+    except (OSError, AttributeError):
+        _psapi = None
+
+
+def _children_maxrss():
+    """POSIX: the largest resident size of any waited-for child so far (None on Windows)."""
+    if os.name == "nt":
+        return None
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def _peak_memory_kb(proc, maxrss_before):
+    """Peak memory of a finished child in kB, or None when it cannot be measured.
+
+    Windows reads the peak working set through the process handle, which stays valid after exit
+    (and after a kill) while the Popen object lives. Elsewhere getrusage only reports the largest
+    child ever, so the value counts only when this child raised it.
+    """
+    try:
+        if os.name == "nt":
+            if _psapi is None:
+                return None
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            if not _psapi.GetProcessMemoryInfo(int(proc._handle), ctypes.byref(counters), counters.cb):
+                return None
+            return counters.PeakWorkingSetSize // 1024
+        after = _children_maxrss()
+        if after is None or maxrss_before is None or after <= maxrss_before:
+            return None
+        return after // 1024 if sys.platform == "darwin" else after
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
 def _reader(stream, limit, sink, on_overflow):
     total = 0
     while True:
@@ -237,7 +291,7 @@ def cleanup(b):
 def _compile_failure(b, timeout):
     return {"stdout": "", "stderr": b.compile_error, "exit_code": None, "elapsed_ms": 0, "timed_out": False,
             "output_exceeded": False, "timeout_sec": CONFIG["timeout"] if timeout is None else timeout,
-            "compile_error": b.compile_error}
+            "peak_memory_kb": None, "compile_error": b.compile_error}
 
 
 def run_code(code, stdin_text, timeout=None, lang="py"):
@@ -268,6 +322,7 @@ def execute(b, stdin_text, timeout=None):
 
     out, err = _Sink(), _Sink()
     timed_out = False
+    maxrss_before = _children_maxrss()
     start = time.perf_counter()
     proc = subprocess.Popen(
         b.argv,
@@ -311,6 +366,7 @@ def execute(b, stdin_text, timeout=None):
     for t in readers:
         t.join(timeout=2)
     exit_code = proc.returncode
+    peak_kb = _peak_memory_kb(proc, maxrss_before)
 
     def decode(sink):
         return b"".join(sink).decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -323,6 +379,7 @@ def execute(b, stdin_text, timeout=None):
         "stderr": stderr,
         "exit_code": exit_code,
         "elapsed_ms": round(elapsed * 1000),
+        "peak_memory_kb": peak_kb,
         "timed_out": timed_out,
         "output_exceeded": out.overflow or err.overflow,
         "timeout_sec": timeout,
@@ -512,6 +569,49 @@ def get_problem(number, refresh=False, fetch=None, need_statement=True):
         pass
     info["cached"] = False
     return info
+
+
+_LIMIT_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+LIMIT_SEE_BELOW_NOTE = "문제의 제한 섹션을 확인하세요"
+
+
+def _first_number(text):
+    m = _LIMIT_NUMBER_RE.search(text or "")
+    return float(m.group()) if m else None
+
+
+def effective_limits(time_limit, memory_limit, lang):
+    """A problem's time (seconds) and memory (MB) limits for `lang`, by BOJ's per-language rules.
+
+    "추가 시간 없음" / "추가 메모리 없음" keep the original value; "하단 참고" keeps the rule but adds
+    a note, because the real per-language limits are then in the problem text. Unreadable cells give None.
+    """
+    time_limit, memory_limit = time_limit or "", memory_limit or ""
+    spec = languages.LANGUAGES[languages.get(lang)]
+    parts = []
+
+    def scaled(text, rule, no_extra, label, unit):
+        base = _first_number(text)
+        mult, add = (1, 0) if no_extra in text else rule
+        if no_extra in text:
+            parts.append(no_extra)
+        elif (mult, add) == (1, 0):
+            parts.append(f"{label} 그대로")
+        else:
+            parts.append(f"{label} ×{mult}+{add}{unit}")
+        return base, None if base is None else round(base * mult + add, 3)
+
+    base_time, time_sec = scaled(time_limit, spec["limits"]["time"], "추가 시간 없음", "시간", "초")
+    base_memory, memory_mb = scaled(memory_limit, spec["limits"]["memory"], "추가 메모리 없음", "메모리", " MB")
+    note = LIMIT_SEE_BELOW_NOTE if "하단 참고" in time_limit + memory_limit else ""
+    return {"time_sec": time_sec, "memory_mb": memory_mb, "base_time_sec": base_time, "base_memory_mb": base_memory,
+            "rule": f"{spec['name']}: " + ", ".join(parts), "note": note}
+
+
+def problem_limits(info):
+    """effective_limits for every language, for the /api/problem response (never cached)."""
+    return {key: effective_limits(info.get("time_limit", ""), info.get("memory_limit", ""), key)
+            for key in languages.LANGUAGES}
 
 
 def title_for(number):
@@ -738,7 +838,8 @@ class Handler(BaseHTTPRequestHandler):
             number = m.group(1)
             if not PROBLEM_RE.match(number):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
-            return self._json(get_problem(number, refresh="refresh=1" in query))
+            info = get_problem(number, refresh="refresh=1" in query)
+            return self._json({**info, "limits": problem_limits(info)})
         return self._static(path)
 
     def _static(self, path):
