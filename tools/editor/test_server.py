@@ -80,6 +80,64 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual(server.judge("raise SystemExit(3)\n", samples[:1])[0]["status"], "RE")
 
 
+CPP_ECHO = ('#include <bits/stdc++.h>\nusing namespace std;\nint main(){string s,t;'
+            'while(getline(cin,s)) t+=s+"\\n"; cout<<t<<"한글\\n";}\n')
+
+
+class FindGxxTests(unittest.TestCase):
+    def test_finds_winget_install_when_not_on_path(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        bin_dir = Path(tmp) / "WinGet" / "Packages" / "BrechtSanders.WinLibs.POSIX.UCRT_x" / "mingw64" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "g++.exe").write_bytes(b"")
+        with mock.patch.object(server.shutil, "which", return_value=None), \
+                mock.patch.dict(server.os.environ, {"ProgramFiles": tmp, "LOCALAPPDATA": tmp, "SystemDrive": ""}):
+            self.assertEqual(server.find_gxx(), str(bin_dir / "g++.exe"))
+        with mock.patch.object(server.shutil, "which", return_value=None), \
+                mock.patch.dict(server.os.environ, {"ProgramFiles": "", "LOCALAPPDATA": "", "SystemDrive": tmp}):
+            self.assertIsNone(server.find_gxx())
+
+    def test_finds_space_free_winlibs_location(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        bin_dir = Path(tmp) / "WinLibs" / "mingw64" / "bin"
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "g++.exe").write_bytes(b"")
+        with mock.patch.object(server.shutil, "which", return_value=None), \
+                mock.patch.dict(server.os.environ, {"ProgramFiles": "", "LOCALAPPDATA": "", "SystemDrive": tmp}):
+            self.assertEqual(server.find_gxx(), str(bin_dir / "g++.exe"))
+
+
+@unittest.skipUnless(server.CONFIG["gxx"], "g++ not installed")
+class CppTests(unittest.TestCase):
+    def test_run_echo_and_unicode(self):
+        r = server.run_code(CPP_ECHO, "1 2\n3\n", lang="cpp")
+        self.assertEqual((r["exit_code"], r["stdout"], r["compile_error"]), (0, "1 2\n3\n한글\n", None))
+
+    def test_compile_error(self):
+        r = server.run_code("int main( {", "", lang="cpp")
+        self.assertIsNotNone(r["compile_error"])
+        self.assertIn("Main.cc", r["compile_error"])
+        self.assertNotIn("boj-run-", r["compile_error"])
+        self.assertIsNone(r["exit_code"])
+        res = server.judge("int main( {", [{"input": "", "output": ""}], lang="cpp")
+        self.assertEqual((res[0]["status"], res[0]["verdict"]), ("CE", "컴파일 에러"))
+
+    def test_verdicts(self):
+        samples = [{"input": "a\n", "output": "a\n한글\n"}, {"input": "a\n", "output": "b\n"}]
+        self.assertEqual([r["status"] for r in server.judge(CPP_ECHO, samples, lang="cpp")], ["AC", "WA"])
+        self.assertEqual(server.run_code("int main(){return 3;}", "", lang="cpp")["exit_code"], 3)
+        self.assertTrue(server.run_code("int main(){for(;;);}", "", timeout=1, lang="cpp")["timed_out"])
+
+    def test_deep_recursion(self):
+        # volatile frame keeps GCC from turning the recursion into a loop; ~200000 frames need well over 2 MB
+        code = ("#include <cstdio>\nint f(int n){volatile char b[128]; b[0]=(char)n; return n?f(n-1)+(b[0]&1):0;}\n"
+                'int main(){printf("%d", f(200000));}\n')
+        r = server.run_code(code, "", lang="cpp")
+        self.assertEqual((r["exit_code"], r["stdout"]), (0, "100000"))
+
+
 class ProblemTests(unittest.TestCase):
     def setUp(self):
         self.cache = tempfile.mkdtemp()
@@ -210,6 +268,8 @@ class HttpTests(unittest.TestCase):
         self.assertEqual((langs["py"]["boj_id"], langs["cpp"]["boj_id"]), (28, 84))
         self.assertEqual((langs["py"]["ext"], langs["cpp"]["ext"]), (".py", ".cpp"))
         self.assertTrue(langs["py"]["run"])
+        self.assertEqual(langs["cpp"]["run"], bool(server.CONFIG["gxx"]))
+        self.assertEqual(langs["cpp"]["run_reason"], "" if server.CONFIG["gxx"] else "g++ 없음")
 
     def test_failed_save_keeps_existing_file(self):
         target = Path(self.root) / "4321.py"
@@ -225,6 +285,10 @@ class HttpTests(unittest.TestCase):
     def test_run_endpoint(self):
         status, data = self.request("/api/run", {"code": ECHO, "input": "hi"})
         self.assertEqual((status, data["stdout"]), (200, "hi\n"))
+
+    def test_run_and_judge_reject_unknown_language(self):
+        self.assertEqual(self.request("/api/run", {"code": ECHO, "lang": "java"})[0], 400)
+        self.assertEqual(self.request("/api/judge", {"code": ECHO, "problem": "1000", "lang": "java"})[0], 400)
 
     def test_rejects_cross_site_requests(self):
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)

@@ -20,6 +20,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -55,6 +56,30 @@ CONFIG = {
     "stdout_limit": 2 * 1024 * 1024,
     "stderr_limit": 256 * 1024,
 }
+
+
+def find_gxx():
+    """Path to g++: PATH first, then where WinLibs is usually installed (an old shell's PATH may predate it)."""
+    found = shutil.which("g++")
+    if found:
+        return found
+    candidates = []
+    drive = os.environ.get("SystemDrive")
+    if drive:
+        # README installs WinLibs here: this GCC cannot link from a folder whose path has spaces.
+        candidates.append(Path(drive + os.sep) / "WinLibs" / "mingw64" / "bin" / "g++.exe")
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if not base:
+            continue
+        for root in (Path(base) / "WinGet" / "Packages", Path(base) / "Microsoft" / "WinGet" / "Packages"):
+            candidates += sorted(root.glob("BrechtSanders.WinLibs*/mingw64/bin/g++.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+CONFIG["gxx"] = find_gxx()
 
 
 # --------------------------------------------------------------------------
@@ -102,12 +127,108 @@ def _reader(stream, limit, sink, on_overflow):
     stream.close()
 
 
-def run_code(code, stdin_text, timeout=None):
-    """Run `code` with the configured Python 3 and return a result dict."""
-    timeout = CONFIG["timeout"] if timeout is None else timeout
+CPP_SOURCE = "Main.cc"
+CPP_EXE = "Main.exe" if os.name == "nt" else "Main"
+# BOJ's C++17 command line (https://www.acmicpc.net/help/language)
+CPP_FLAGS = ["-O2", "-Wall", "-lm", "-static", "-std=gnu++17", "-DONLINE_JUDGE", "-DBOJ"]
+if os.name == "nt":
+    # Windows' default ~2 MB stack crashes deep recursion that passes on BOJ; reserve 256 MB.
+    CPP_FLAGS.append("-Wl,--stack,268435456")
+COMPILE_TIMEOUT = 60
+
+
+@dataclass
+class Build:
+    """A solution ready to execute: its temp folder, the command line, or why it failed to compile."""
+    workdir: str
+    argv: list
+    compile_error: str | None = None
+
+
+def _process_kwargs():
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _strip_workdir(text, workdir):
+    """Hide the temp folder so messages read `solution.py` / `Main.cc`."""
+    for base in dict.fromkeys([workdir, str(Path(workdir).resolve())]):
+        for prefix in (base + os.sep, base.replace("\\", "/") + "/", base):
+            text = text.replace(prefix, "")
+    return text
+
+
+def _compile(b, code, gxx):
+    (Path(b.workdir) / CPP_SOURCE).write_text(code, encoding="utf-8", newline="")
+    env = dict(os.environ)
+    # g++ finds as/ld next to itself even when an old shell's PATH predates the install.
+    env["PATH"] = str(Path(gxx).parent) + os.pathsep + env.get("PATH", "")
+    try:
+        proc = subprocess.Popen([gxx, CPP_SOURCE, "-o", CPP_EXE, *CPP_FLAGS], cwd=b.workdir,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=env, **_process_kwargs())
+    except OSError as e:
+        return f"g++를 실행할 수 없습니다: {e}"
+    try:
+        out, _ = proc.communicate(timeout=COMPILE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        proc.communicate()
+        return "컴파일 시간 초과"
+    if proc.returncode == 0:
+        return None
+    text = _strip_workdir(out.decode("utf-8", errors="replace").replace("\r\n", "\n"), b.workdir).strip()
+    return text or f"g++ 실패 (exit {proc.returncode})"
+
+
+def build(code, lang):
+    """Write `code` to a temp folder and compile it if needed. Always pair with cleanup()."""
+    lang = languages.get(lang)
     workdir = tempfile.mkdtemp(prefix="boj-run-")
-    script = Path(workdir) / SCRIPT_NAME
-    script.write_text(code, encoding="utf-8", newline="")
+    if lang == "py":
+        (Path(workdir) / SCRIPT_NAME).write_text(code, encoding="utf-8", newline="")
+        return Build(workdir, [CONFIG["python"], "-X", "utf8", SCRIPT_NAME])
+    b = Build(workdir, [str(Path(workdir) / CPP_EXE)])
+    gxx = CONFIG.get("gxx")
+    if not gxx:
+        b.compile_error = "g++가 없어 C++을 컴파일할 수 없습니다. 설치 방법은 tools/editor/README.md를 보세요."
+    else:
+        b.compile_error = _compile(b, code, gxx)
+    return b
+
+
+def cleanup(b):
+    for _ in range(5):
+        shutil.rmtree(b.workdir, ignore_errors=True)
+        if not os.path.exists(b.workdir):
+            return
+        time.sleep(0.1)  # a just-killed Main.exe can stay locked for a moment on Windows
+
+
+def _compile_failure(b, timeout):
+    return {"stdout": "", "stderr": b.compile_error, "exit_code": None, "elapsed_ms": 0, "timed_out": False,
+            "output_exceeded": False, "timeout_sec": CONFIG["timeout"] if timeout is None else timeout,
+            "compile_error": b.compile_error}
+
+
+def run_code(code, stdin_text, timeout=None, lang="py"):
+    """Build and run `code` once and return a result dict."""
+    b = build(code, lang)
+    try:
+        if b.compile_error is not None:
+            return _compile_failure(b, timeout)
+        result = execute(b, stdin_text, timeout)
+        result["compile_error"] = None
+        return result
+    finally:
+        cleanup(b)
+
+
+def execute(b, stdin_text, timeout=None):
+    """Run a built solution with a time limit, output limits and a process-tree kill."""
+    timeout = CONFIG["timeout"] if timeout is None else timeout
+    workdir = b.workdir
     if stdin_text and not stdin_text.endswith("\n"):
         stdin_text += "\n"
 
@@ -117,68 +238,57 @@ def run_code(code, stdin_text, timeout=None):
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONSTARTUP", None)
 
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-
     out, err = _Sink(), _Sink()
     timed_out = False
     start = time.perf_counter()
-    try:
-        proc = subprocess.Popen(
-            [CONFIG["python"], "-X", "utf8", SCRIPT_NAME],
-            cwd=workdir,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            **kwargs,
-        )
+    proc = subprocess.Popen(
+        b.argv,
+        cwd=workdir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        **_process_kwargs(),
+    )
 
-        def kill():
-            _kill_tree(proc)
+    def kill():
+        _kill_tree(proc)
 
-        readers = [
-            threading.Thread(target=_reader, args=(proc.stdout, CONFIG["stdout_limit"], out, kill), daemon=True),
-            threading.Thread(target=_reader, args=(proc.stderr, CONFIG["stderr_limit"], err, kill), daemon=True),
-        ]
-        for t in readers:
-            t.start()
+    readers = [
+        threading.Thread(target=_reader, args=(proc.stdout, CONFIG["stdout_limit"], out, kill), daemon=True),
+        threading.Thread(target=_reader, args=(proc.stderr, CONFIG["stderr_limit"], err, kill), daemon=True),
+    ]
+    for t in readers:
+        t.start()
 
-        def feed():
+    def feed():
+        try:
+            proc.stdin.write((stdin_text or "").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
             try:
-                proc.stdin.write((stdin_text or "").encode("utf-8"))
+                proc.stdin.close()
             except OSError:
                 pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
 
-        threading.Thread(target=feed, daemon=True).start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
-            proc.wait()
-        elapsed = time.perf_counter() - start
-        for t in readers:
-            t.join(timeout=2)
-        exit_code = proc.returncode
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+    threading.Thread(target=feed, daemon=True).start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        proc.wait()
+    elapsed = time.perf_counter() - start
+    for t in readers:
+        t.join(timeout=2)
+    exit_code = proc.returncode
 
     def decode(sink):
         return b"".join(sink).decode("utf-8", errors="replace").replace("\r\n", "\n")
 
-    stderr = decode(err)
     # Show tracebacks as `File "solution.py"` instead of the temp path.
-    for prefix in {workdir + os.sep, str(Path(workdir).resolve()) + os.sep}:
-        stderr = stderr.replace(prefix, "")
+    stderr = _strip_workdir(decode(err), workdir)
 
     return {
         "stdout": decode(out),
@@ -208,6 +318,8 @@ def outputs_match(actual, expected):
 
 
 def verdict_for(result, expected):
+    if result.get("compile_error"):
+        return "CE", "컴파일 에러"
     if result["timed_out"]:
         return "TLE", "시간 초과"
     if result["output_exceeded"]:
@@ -219,14 +331,23 @@ def verdict_for(result, expected):
     return "WA", "틀렸습니다"
 
 
-def judge(code, samples):
-    results = []
-    for i, sample in enumerate(samples, 1):
-        result = run_code(code, sample.get("input", ""))
-        status, label = verdict_for(result, sample.get("output", ""))
-        result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
-        results.append(result)
-    return results
+def judge(code, samples, lang="py"):
+    """Build once, then run every sample with the same program (only run time is measured)."""
+    b = build(code, lang)
+    try:
+        results = []
+        for i, sample in enumerate(samples, 1):
+            if b.compile_error is not None:
+                result = _compile_failure(b, None)
+            else:
+                result = execute(b, sample.get("input", ""))
+                result["compile_error"] = None
+            status, label = verdict_for(result, sample.get("output", ""))
+            result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
+            results.append(result)
+        return results
+    finally:
+        cleanup(b)
 
 
 # --------------------------------------------------------------------------
@@ -413,7 +534,10 @@ def save_solution(number, code, lang="py"):
 
 def tool_status(lang):
     """(run available, reason, format available, reason) for a language on this machine."""
-    run_ok, run_reason = (True, "") if lang == "py" else (False, "g++ 없음")
+    if lang == "py":
+        run_ok, run_reason = True, ""
+    else:
+        run_ok, run_reason = (True, "") if CONFIG.get("gxx") else (False, "g++ 없음")
     return run_ok, run_reason, False, "정렬 도구 없음"
 
 
@@ -546,12 +670,19 @@ class Handler(BaseHTTPRequestHandler):
         code = data.get("code")
         if not isinstance(code, str):
             return self._error(HTTPStatus.BAD_REQUEST, "missing code")
+        lang = data.get("lang")
+        if lang is not None and not isinstance(lang, str):
+            return self._error(HTTPStatus.BAD_REQUEST, "lang must be a string")
+        try:
+            lang = languages.get(lang)
+        except ValueError as e:
+            return self._error(HTTPStatus.BAD_REQUEST, str(e))
 
         if path == "/api/run":
             stdin_text = data.get("input") or ""
             if not isinstance(stdin_text, str):
                 return self._error(HTTPStatus.BAD_REQUEST, "input must be a string")
-            return self._json(run_code(code, stdin_text))
+            return self._json(run_code(code, stdin_text, lang=lang))
 
         if path == "/api/judge":
             number = str(data.get("problem", ""))
@@ -560,7 +691,7 @@ class Handler(BaseHTTPRequestHandler):
             problem = get_problem(number)
             if not problem.get("samples"):
                 return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
-            results = judge(code, problem["samples"])
+            results = judge(code, problem["samples"], lang=lang)
             return self._json({"problem": number, "results": results,
                                "passed": sum(r["status"] == "AC" for r in results), "total": len(results)})
 
@@ -586,12 +717,13 @@ def _detect_python_version(python):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Local Python 3 editor/runner for Baekjoon practice")
+    ap = argparse.ArgumentParser(description="Local editor/runner for Baekjoon practice (Python 3, C++17)")
     ap.add_argument("--root", default=str(DEFAULT_ROOT),
-                    help="folder where <problem>.py solutions are loaded/saved (default: repo root)")
+                    help="folder where <problem>.py / <problem>.cpp solutions are loaded/saved (default: repo root)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--python", default=sys.executable, help="Python 3 interpreter used to run code")
+    ap.add_argument("--gxx", default=None, help="g++ used to compile C++ (default: PATH, then winget's WinLibs)")
     ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
     args = ap.parse_args(argv)
@@ -599,10 +731,16 @@ def main(argv=None):
     root = Path(args.root).resolve()
     if not root.is_dir():
         ap.error(f"--root does not exist: {root}")
+    gxx = CONFIG["gxx"]
+    if args.gxx:
+        gxx = shutil.which(args.gxx)
+        if not gxx:
+            ap.error(f"--gxx not found: {args.gxx}")
     CONFIG.update({
         "root": root,
         "cache_dir": Path(args.cache_dir).resolve(),
         "python": args.python,
+        "gxx": gxx,
         "timeout": args.timeout,
         "python_version": _detect_python_version(args.python),
     })
@@ -612,6 +750,7 @@ def main(argv=None):
     print(f"BOJ editor: http://{args.host}:{args.port}/", flush=True)
     print(f"  solutions: {root}", flush=True)
     print(f"  python:    {args.python} ({CONFIG['python_version']})", flush=True)
+    print(f"  g++:       {gxx or '없음 (C++ 실행 꺼짐)'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
