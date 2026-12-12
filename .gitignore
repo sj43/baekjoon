@@ -36,3 +36,4 @@
 # Python / BOJ editor tool
 __pycache__/
 tools/editor/.cache/
+tools/editor/.local/

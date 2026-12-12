@@ -7,6 +7,7 @@ Only the Python standard library is used.
 """
 
 import argparse
+import ctypes
 import importlib.util
 import json
 import os
@@ -36,6 +37,8 @@ import statement
 HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = HERE.parent.parent
 DEFAULT_CACHE = HERE / ".cache"
+# Custom tests are personal scratch data: git-ignored, never committed with the solutions.
+DEFAULT_TESTS = HERE / ".local" / "tests"
 STATIC_DIR = HERE / "static"
 
 PROBLEM_RE = re.compile(r"^[1-9][0-9]{0,5}$")
@@ -53,6 +56,7 @@ MAX_BODY = 2 * 1024 * 1024
 CONFIG = {
     "root": DEFAULT_ROOT,
     "cache_dir": DEFAULT_CACHE,
+    "tests_dir": DEFAULT_TESTS,
     "python": sys.executable,
     "timeout": 10.0,
     "stdout_limit": 2 * 1024 * 1024,
@@ -84,6 +88,27 @@ def find_gxx():
 CONFIG["gxx"] = find_gxx()
 
 
+def find_pypy():
+    """Path to PyPy 3: `pypy3` on PATH first, then winget's PyPy folders (an old shell's PATH may predate it).
+
+    A bare `pypy` is not looked up: on many systems it is PyPy for Python 2.
+    """
+    found = shutil.which("pypy3")
+    if found:
+        return found
+    for base, sub in ((os.environ.get("ProgramFiles"), ("WinGet", "Packages")),
+                      (os.environ.get("LOCALAPPDATA"), ("Microsoft", "WinGet", "Packages"))):
+        if not base:
+            continue
+        for candidate in sorted(Path(base).joinpath(*sub).glob("PyPy.PyPy*/*/pypy3.exe"), reverse=True):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+CONFIG["pypy"] = find_pypy()
+
+
 # --------------------------------------------------------------------------
 # Running code
 # --------------------------------------------------------------------------
@@ -111,6 +136,59 @@ def _kill_tree(proc):
 
 class _Sink(list):
     overflow = False
+
+
+if os.name == "nt":
+    from ctypes import wintypes
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    try:
+        _psapi = ctypes.WinDLL("psapi")
+        _psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters),
+                                                wintypes.DWORD]
+    except (OSError, AttributeError):
+        _psapi = None
+
+
+def _children_maxrss():
+    """POSIX: the largest resident size of any waited-for child so far (None on Windows)."""
+    if os.name == "nt":
+        return None
+    try:
+        import resource
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    except (ImportError, OSError, ValueError):
+        return None
+
+
+def _peak_memory_kb(proc, maxrss_before):
+    """Peak memory of a finished child in kB, or None when it cannot be measured.
+
+    Windows reads the peak working set through the process handle, which stays valid after exit
+    (and after a kill) while the Popen object lives. Elsewhere getrusage only reports the largest
+    child ever, so the value counts only when this child raised it.
+    """
+    try:
+        if os.name == "nt":
+            if _psapi is None:
+                return None
+            counters = _ProcessMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            if not _psapi.GetProcessMemoryInfo(int(proc._handle), ctypes.byref(counters), counters.cb):
+                return None
+            return counters.PeakWorkingSetSize // 1024
+        after = _children_maxrss()
+        if after is None or maxrss_before is None or after <= maxrss_before:
+            return None
+        return after // 1024 if sys.platform == "darwin" else after
+    except (OSError, AttributeError, ValueError):
+        return None
 
 
 def _reader(stream, limit, sink, on_overflow):
@@ -191,9 +269,13 @@ def build(code, lang):
     """Write `code` to a temp folder and compile it if needed. Always pair with cleanup()."""
     lang = languages.get(lang)
     workdir = tempfile.mkdtemp(prefix="boj-run-")
-    if lang == "py":
+    if languages.LANGUAGES[lang]["ext"] == ".py":
         (Path(workdir) / SCRIPT_NAME).write_text(code, encoding="utf-8", newline="")
-        return Build(workdir, [CONFIG["python"], "-X", "utf8", SCRIPT_NAME])
+        interpreter = CONFIG["python"] if lang == "py" else CONFIG.get("pypy")
+        b = Build(workdir, [interpreter, "-X", "utf8", SCRIPT_NAME])
+        if not interpreter:
+            b.compile_error = "PyPy가 없어 실행할 수 없습니다. 설치 방법은 tools/editor/README.md를 보세요."
+        return b
     b = Build(workdir, [str(Path(workdir) / CPP_EXE)])
     gxx = CONFIG.get("gxx")
     if not gxx:
@@ -214,7 +296,7 @@ def cleanup(b):
 def _compile_failure(b, timeout):
     return {"stdout": "", "stderr": b.compile_error, "exit_code": None, "elapsed_ms": 0, "timed_out": False,
             "output_exceeded": False, "timeout_sec": CONFIG["timeout"] if timeout is None else timeout,
-            "compile_error": b.compile_error}
+            "peak_memory_kb": None, "compile_error": b.compile_error}
 
 
 def run_code(code, stdin_text, timeout=None, lang="py"):
@@ -245,6 +327,7 @@ def execute(b, stdin_text, timeout=None):
 
     out, err = _Sink(), _Sink()
     timed_out = False
+    maxrss_before = _children_maxrss()
     start = time.perf_counter()
     proc = subprocess.Popen(
         b.argv,
@@ -288,6 +371,7 @@ def execute(b, stdin_text, timeout=None):
     for t in readers:
         t.join(timeout=2)
     exit_code = proc.returncode
+    peak_kb = _peak_memory_kb(proc, maxrss_before)
 
     def decode(sink):
         return b"".join(sink).decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -300,6 +384,7 @@ def execute(b, stdin_text, timeout=None):
         "stderr": stderr,
         "exit_code": exit_code,
         "elapsed_ms": round(elapsed * 1000),
+        "peak_memory_kb": peak_kb,
         "timed_out": timed_out,
         "output_exceeded": out.overflow or err.overflow,
         "timeout_sec": timeout,
@@ -323,6 +408,7 @@ def outputs_match(actual, expected):
 
 
 def verdict_for(result, expected):
+    """(status, label) for a run; `expected=None` means the output is only shown, not checked."""
     if result.get("compile_error"):
         return "CE", "컴파일 에러"
     if result["timed_out"]:
@@ -331,28 +417,50 @@ def verdict_for(result, expected):
         return "OLE", "출력 초과"
     if result["exit_code"] != 0:
         return "RE", "런타임 에러"
+    if expected is None:
+        return "RUN", "실행됨"
     if outputs_match(result["stdout"], expected):
         return "AC", "맞았습니다!!"
     return "WA", "틀렸습니다"
 
 
-def judge(code, samples, lang="py"):
-    """Build once, then run every sample with the same program (only run time is measured)."""
+def judge(code, samples, lang="py", tests=()):
+    """Build once, then run every sample and then every custom test with the same program.
+
+    Each result carries `kind` ("sample" / "custom") and a 1-based `index` within its kind; custom
+    results also carry the test's `id`. Only run time is measured.
+    """
+    cases = [("sample", i, None, s.get("input", ""), s.get("output", "")) for i, s in enumerate(samples, 1)]
+    cases += [("custom", i, t["id"], t["input"], t["expected"]) for i, t in enumerate(tests, 1)]
     b = build(code, lang)
     try:
         results = []
-        for i, sample in enumerate(samples, 1):
+        for kind, index, test_id, stdin_text, expected in cases:
             if b.compile_error is not None:
                 result = _compile_failure(b, None)
             else:
-                result = execute(b, sample.get("input", ""))
+                result = execute(b, stdin_text)
                 result["compile_error"] = None
-            status, label = verdict_for(result, sample.get("output", ""))
-            result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
+            status, label = verdict_for(result, expected)
+            result.update({"kind": kind, "index": index, "status": status, "verdict": label, "expected": expected})
+            if test_id is not None:
+                result["id"] = test_id
             results.append(result)
         return results
     finally:
         cleanup(b)
+
+
+def judge_summary(results):
+    """Counts for the judge response: only results with an expected output are passed/failed.
+
+    `broken` counts output-only results that did not end as RUN (a crash, timeout, output or compile
+    error): they are not passed or failed, but they still fail the run.
+    """
+    checked = [r for r in results if r["expected"] is not None]
+    return {"passed": sum(r["status"] == "AC" for r in checked), "total": len(checked),
+            "ran": len(results) - len(checked),
+            "broken": sum(r["expected"] is None and r["status"] != "RUN" for r in results)}
 
 
 # --------------------------------------------------------------------------
@@ -491,6 +599,49 @@ def get_problem(number, refresh=False, fetch=None, need_statement=True):
     return info
 
 
+_LIMIT_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+LIMIT_SEE_BELOW_NOTE = "문제의 제한 섹션을 확인하세요"
+
+
+def _first_number(text):
+    m = _LIMIT_NUMBER_RE.search(text or "")
+    return float(m.group()) if m else None
+
+
+def effective_limits(time_limit, memory_limit, lang):
+    """A problem's time (seconds) and memory (MB) limits for `lang`, by BOJ's per-language rules.
+
+    "추가 시간 없음" / "추가 메모리 없음" keep the original value; "하단 참고" keeps the rule but adds
+    a note, because the real per-language limits are then in the problem text. Unreadable cells give None.
+    """
+    time_limit, memory_limit = time_limit or "", memory_limit or ""
+    spec = languages.LANGUAGES[languages.get(lang)]
+    parts = []
+
+    def scaled(text, rule, no_extra, label, unit):
+        base = _first_number(text)
+        mult, add = (1, 0) if no_extra in text else rule
+        if no_extra in text:
+            parts.append(no_extra)
+        elif (mult, add) == (1, 0):
+            parts.append(f"{label} 그대로")
+        else:
+            parts.append(f"{label} ×{mult}+{add}{unit}")
+        return base, None if base is None else round(base * mult + add, 3)
+
+    base_time, time_sec = scaled(time_limit, spec["limits"]["time"], "추가 시간 없음", "시간", "초")
+    base_memory, memory_mb = scaled(memory_limit, spec["limits"]["memory"], "추가 메모리 없음", "메모리", " MB")
+    note = LIMIT_SEE_BELOW_NOTE if "하단 참고" in time_limit + memory_limit else ""
+    return {"time_sec": time_sec, "memory_mb": memory_mb, "base_time_sec": base_time, "base_memory_mb": base_memory,
+            "rule": f"{spec['name']}: " + ", ".join(parts), "note": note}
+
+
+def problem_limits(info):
+    """effective_limits for every language, for the /api/problem response (never cached)."""
+    return {key: effective_limits(info.get("time_limit", ""), info.get("memory_limit", ""), key)
+            for key in languages.LANGUAGES}
+
+
 def title_for(number):
     """Problem title for README generation ('' when unavailable)."""
     info = get_problem(number, need_statement=False)
@@ -513,7 +664,14 @@ def solution_path(number, lang="py"):
 def load_solution(number, lang="py"):
     lang = languages.get(lang)
     path = solution_path(number, lang)
-    others = [key for key in languages.LANGUAGES if key != lang and solution_path(number, key).is_file()]
+    # Other files this problem has, one entry per extension (Python 3 and PyPy3 share <n>.py).
+    exts = {languages.LANGUAGES[lang]["ext"]}
+    others = []
+    for key, spec in languages.LANGUAGES.items():
+        if spec["ext"] not in exts:
+            exts.add(spec["ext"])
+            if solution_path(number, key).is_file():
+                others.append(key)
     result = {"number": number, "lang": lang, "others": others, "path": str(path)}
     if not path.is_file():
         return {**result, "exists": False, "code": languages.LANGUAGES[lang]["starter"]}
@@ -529,26 +687,116 @@ def load_solution(number, lang="py"):
     return {**result, "exists": True, "code": code.replace("\r\n", "\n")}
 
 
+def _write_atomic(path, text):
+    """Write to a temp file, then swap it in: a failed write never leaves a partial file.
+
+    Each write gets its own temp file, so concurrent saves of the same file never mix their bytes.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def save_solution(number, code, lang="py"):
     path = solution_path(number, lang)
-    tmp = path.with_name(f".{path.name}.tmp")
-    # Write to a temp file, then swap it in: a failed save never leaves a partial file.
-    try:
-        tmp.write_text(code, encoding="utf-8", newline="")
-        os.replace(tmp, path)
-    except OSError:
-        tmp.unlink(missing_ok=True)
-        raise
+    _write_atomic(path, code)
     return {"number": number, "lang": languages.get(lang), "saved": True, "path": str(path)}
+
+
+# --------------------------------------------------------------------------
+# Custom tests
+# --------------------------------------------------------------------------
+
+MAX_TESTS = 50
+MAX_TEST_BYTES = 1024 * 1024
+MAX_SUITE_BYTES = 8 * 1024 * 1024
+# The whole suite comes in one POST, and JSON may escape a control character as \uXXXX: 6 bytes for 1.
+MAX_TESTS_BODY = 6 * MAX_SUITE_BYTES + 64 * 1024
+TEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+TESTS_FILE_VERSION = 1
+
+
+class TestsFileError(Exception):
+    """A custom-test file exists but cannot be read; it is reported, never treated as empty."""
+
+
+def _tests_path(number):
+    if not PROBLEM_RE.match(number):
+        raise ValueError("invalid problem number")
+    return Path(CONFIG["tests_dir"]) / f"{number}.json"
+
+
+def _validate_tests(tests):
+    """Normalized copy of a test list, or ValueError with a message for the page."""
+    if not isinstance(tests, list):
+        raise ValueError("tests must be a list")
+    if len(tests) > MAX_TESTS:
+        raise ValueError(f"테스트는 {MAX_TESTS}개까지 저장할 수 있습니다.")
+    out, ids = [], set()
+    total = 0
+    for t in tests:
+        if not isinstance(t, dict):
+            raise ValueError("each test must be an object")
+        test_id, stdin_text, expected = t.get("id"), t.get("input"), t.get("expected")
+        if not isinstance(test_id, str) or not TEST_ID_RE.match(test_id) or test_id in ids:
+            raise ValueError("invalid test id")
+        if not isinstance(stdin_text, str) or not (expected is None or isinstance(expected, str)):
+            raise ValueError("input and expected must be strings")
+        for text in (stdin_text, expected or ""):
+            size = len(text.encode("utf-8"))
+            if size > MAX_TEST_BYTES:
+                raise ValueError("입력과 기대 출력은 각각 1 MB까지입니다.")
+            total += size
+        if total > MAX_SUITE_BYTES:
+            raise ValueError(f"입력과 기대 출력은 모두 합쳐 {MAX_SUITE_BYTES // (1024 * 1024)} MB까지입니다.")
+        ids.add(test_id)
+        out.append({"id": test_id, "input": stdin_text.replace("\r\n", "\n"),
+                    "expected": None if expected is None else expected.replace("\r\n", "\n")})
+    return out
+
+
+def load_tests(number):
+    """A problem's custom tests; a missing file gives an empty list, an unreadable one TestsFileError."""
+    path = _tests_path(number)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return _validate_tests(data.get("tests"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, AttributeError) as e:
+        sys.stderr.write(f"custom tests: cannot read {path}: {e}\n")
+        raise TestsFileError(f"내 테스트 파일을 읽지 못했습니다 ({path}): {e}") from e
+
+
+def save_tests(number, tests):
+    """Replace a problem's custom tests (atomically); an empty list removes the file."""
+    path = _tests_path(number)
+    tests = _validate_tests(tests)
+    if not tests:
+        path.unlink(missing_ok=True)
+        return tests
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, json.dumps({"version": TESTS_FILE_VERSION, "tests": tests}, ensure_ascii=False, indent=1))
+    return tests
+
+
+# The CONFIG entry each language needs to run, and the reason shown when it is missing.
+RUNNERS = {"py": ("python", ""), "pypy": ("pypy", "PyPy 없음"), "cpp": ("gxx", "g++ 없음")}
 
 
 def language_list():
     """Each language's table entry plus whether it can run and be formatted on this machine."""
     out = []
     for key, spec in languages.LANGUAGES.items():
-        run_ok = key == "py" or bool(CONFIG.get("gxx"))
+        tool, missing = RUNNERS[key]
+        run_ok = bool(CONFIG.get(tool))
         fmt_ok = find_formatter(key) is not None
-        out.append({"key": key, **spec, "run": run_ok, "run_reason": "" if run_ok else "g++ 없음",
+        out.append({"key": key, **spec, "run": run_ok, "run_reason": "" if run_ok else missing,
                     "format": fmt_ok, "format_reason": "" if fmt_ok else _formatter_missing(key)})
     return out
 
@@ -557,7 +805,7 @@ def language_list():
 # Formatting
 # --------------------------------------------------------------------------
 
-FORMATTER_NAMES = {"py": "ruff", "cpp": "clang-format"}
+FORMATTER_NAMES = {"py": "ruff", "pypy": "ruff", "cpp": "clang-format"}
 FORMATTER_INSTALL = "pip install ruff clang-format"
 FORMAT_TIMEOUT = 20
 
@@ -580,7 +828,7 @@ def _find_clang_format():
 
 def find_formatter(lang):
     """Command line that formats stdin to stdout for `lang`, or None when the tool is missing."""
-    if lang == "py":
+    if lang in ("py", "pypy"):
         if importlib.util.find_spec("ruff") is None:
             return None
         return [sys.executable, "-m", "ruff", "format", "--stdin-filename", SCRIPT_NAME, "-"]
@@ -667,9 +915,9 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         return not origin or bool(LOCAL_ORIGIN_RE.match(origin))
 
-    def _read_json(self):
+    def _read_json(self, limit=MAX_BODY):
         length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        if length > limit:
             raise ValueError("request too large")
         data = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
         if not isinstance(data, dict):
@@ -703,7 +951,16 @@ class Handler(BaseHTTPRequestHandler):
             number = m.group(1)
             if not PROBLEM_RE.match(number):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
-            return self._json(get_problem(number, refresh="refresh=1" in query))
+            info = get_problem(number, refresh="refresh=1" in query)
+            return self._json({**info, "limits": problem_limits(info)})
+        m = re.match(r"^/api/tests/(\d+)$", path)
+        if m:
+            if not PROBLEM_RE.match(m.group(1)):
+                return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
+            try:
+                return self._json({"tests": load_tests(m.group(1))})
+            except TestsFileError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
         return self._static(path)
 
     def _static(self, path):
@@ -717,11 +974,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._host_ok() or not self._api_post_ok():
             return self._error(HTTPStatus.FORBIDDEN, "forbidden")
+        path = self.path.partition("?")[0]
+        tests_route = re.match(r"^/api/tests/(\d+)$", path)
         try:
-            data = self._read_json()
+            data = self._read_json(MAX_TESTS_BODY if tests_route else MAX_BODY)
         except (ValueError, UnicodeDecodeError) as e:
             return self._error(HTTPStatus.BAD_REQUEST, f"bad request: {e}")
-        path = self.path.partition("?")[0]
 
         if path == "/api/git/publish":
             files = data.get("files")
@@ -733,6 +991,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(gitops.publish(CONFIG["root"], files, title_for))
             finally:
                 PUBLISH_LOCK.release()
+
+        if tests_route:
+            try:
+                return self._json({"tests": save_tests(tests_route.group(1), data.get("tests"))})
+            except ValueError as e:
+                return self._error(HTTPStatus.BAD_REQUEST, str(e))
+            except OSError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"테스트 저장 실패: {e}")
 
         code = data.get("code")
         if not isinstance(code, str):
@@ -763,11 +1029,15 @@ class Handler(BaseHTTPRequestHandler):
             if not PROBLEM_RE.match(number):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
             problem = get_problem(number, need_statement=False)
-            if not problem.get("samples"):
+            samples = problem.get("samples") or []
+            try:
+                tests = load_tests(number)
+            except TestsFileError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, str(e))
+            if not samples and not tests:
                 return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
-            results = judge(code, problem["samples"], lang=lang)
-            return self._json({"problem": number, "results": results,
-                               "passed": sum(r["status"] == "AC" for r in results), "total": len(results)})
+            results = judge(code, samples, lang=lang, tests=tests)
+            return self._json({"problem": number, "results": results, **judge_summary(results)})
 
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
@@ -791,7 +1061,7 @@ def _detect_python_version(python):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Local editor/runner for Baekjoon practice (Python 3, C++17)")
+    ap = argparse.ArgumentParser(description="Local editor/runner for Baekjoon practice (Python 3, PyPy3, C++17)")
     ap.add_argument("--root", default=str(DEFAULT_ROOT),
                     help="folder where <problem>.py / <problem>.cpp solutions are loaded/saved (default: repo root)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
@@ -799,8 +1069,10 @@ def main(argv=None):
     ap.add_argument("--python", default=sys.executable, help="Python 3 interpreter used to run code")
     ap.add_argument("--gxx", default=None,
                     help="g++ used to compile C++ (default: PATH, then C:\\WinLibs\\mingw64\\bin, then winget's WinLibs)")
+    ap.add_argument("--pypy", default=None, help="PyPy 3 used for PyPy3 (default: pypy3 on PATH, then winget's PyPy)")
     ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
+    ap.add_argument("--tests-dir", default=str(DEFAULT_TESTS), help="where custom tests are kept (git-ignored)")
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -811,11 +1083,18 @@ def main(argv=None):
         gxx = shutil.which(args.gxx)
         if not gxx:
             ap.error(f"--gxx not found: {args.gxx}")
+    pypy = CONFIG["pypy"]
+    if args.pypy:
+        pypy = shutil.which(args.pypy)
+        if not pypy:
+            ap.error(f"--pypy not found: {args.pypy}")
     CONFIG.update({
         "root": root,
         "cache_dir": Path(args.cache_dir).resolve(),
+        "tests_dir": Path(args.tests_dir).resolve(),
         "python": args.python,
         "gxx": gxx,
+        "pypy": pypy,
         "timeout": args.timeout,
         "python_version": _detect_python_version(args.python),
     })
@@ -826,6 +1105,7 @@ def main(argv=None):
     print(f"  solutions: {root}", flush=True)
     print(f"  python:    {args.python} ({CONFIG['python_version']})", flush=True)
     print(f"  g++:       {gxx or '없음 (C++ 실행 꺼짐)'}", flush=True)
+    print(f"  pypy:      {pypy or '없음 (PyPy3 실행 꺼짐)'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

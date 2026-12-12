@@ -67,9 +67,13 @@
           <button role="tab" data-tab="samples">예제 <span id="sample-count"></span></button>
           <span id="run-status" class="run-status"></span>
         </nav>
+        <div id="advice" class="advice" role="status" hidden></div>
 
         <div class="tab-body" data-tab-body="io">
-          <label class="field-label" for="stdin">입력 (stdin)</label>
+          <div class="field-row">
+            <label class="field-label" for="stdin">입력 (stdin)</label>
+            <button id="save-as-test" class="small" type="button" title="지금 입력을 내 테스트로 저장 (예제 탭에서 채점에 함께 돌아요)">테스트로 추가</button>
+          </div>
           <textarea id="stdin" class="mono" spellcheck="false" placeholder="여기에 입력을 붙여넣으세요"></textarea>
           <div class="field-label">출력 (stdout)</div>
           <pre id="stdout" class="mono out"></pre>
@@ -85,6 +89,13 @@
             <button id="refresh-samples" class="small" title="acmicpc.net에서 다시 가져오기" hidden>↻ 새로고침</button>
           </div>
           <div id="samples"></div>
+          <div class="tests-head">
+            <span class="title">내 테스트 <span id="test-count"></span></span>
+            <span id="tests-status" class="muted" role="status"></span>
+            <span class="spacer"></span>
+            <button id="add-test" class="small" type="button" title="입력과 기대 출력을 직접 쓰는 테스트 (이 PC에만 저장, 커밋되지 않아요)" disabled>+ 테스트 추가</button>
+          </div>
+          <div id="my-tests"></div>
         </div>
       </section>
     </div>
