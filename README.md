@@ -24,7 +24,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 66문제
+총 68문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -85,6 +85,8 @@ python tools\editor\server.py --port 8765
 | [14746](https://www.acmicpc.net/problem/14746) | Closest Pair | C++ | [14746.cpp](14746.cpp) |
 | [14753](https://www.acmicpc.net/problem/14753) | MultiMax | C++ | [14753.cpp](14753.cpp) |
 | [14754](https://www.acmicpc.net/problem/14754) | Pizza Boxes | C++ | [14754.cpp](14754.cpp) |
+| [14888](https://www.acmicpc.net/problem/14888) | 연산자 끼워넣기 | Python 3 | [14888.py](14888.py) |
+| [14889](https://www.acmicpc.net/problem/14889) | 스타트와 링크 | Python 3 | [14889.py](14889.py) |
 | [14953](https://www.acmicpc.net/problem/14953) | Game Map | C++ | [14953.cpp](14953.cpp) |
 | [14954](https://www.acmicpc.net/problem/14954) | Happy Number | C++ | [14954.cpp](14954.cpp) |
 | [14961](https://www.acmicpc.net/problem/14961) | Untangling Chain | C++ | [14961.cpp](14961.cpp) |
