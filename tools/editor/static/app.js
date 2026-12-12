@@ -36,7 +36,10 @@
     labels: [],
     limits: null,      // /api/problem's per-language limits for the current problem
     problemInfo: null, // the last /api/problem response for the current problem
-    judged: null,      // {lang, code} of the last judge run where every sample passed
+    tests: [],         // custom tests of state.testsProblem: [{id, input, expected|null}]
+    testsProblem: "",
+    lastRun: null,     // {problem, input, stdout, ok} of the last ▶ 실행, for "테스트로 추가"
+    judged: null,      // {problem, lang, code, tests} of the last judge run where everything passed
     busy: false,
   };
   const langInfo = (lang = state.lang) => state.langs[lang] || FALLBACK_LANGS.py;
@@ -271,9 +274,9 @@
     state.busy = busy;
     const canRun = langInfo().run;
     $("run").disabled = busy || !canRun;
-    $("judge").disabled = busy || !canRun || !state.problem || !state.samples.length;
+    $("judge").disabled = busy || !canRun || !state.problem || !(state.samples.length || state.tests.length);
     $("submit").disabled = busy || !state.problem;
-    if (busy) setRunStatus(el("span", { class: "muted", text: label }));
+    if (busy && label) setRunStatus(el("span", { class: "muted", text: label }));
   }
 
   function switchTab(name) {
@@ -409,13 +412,18 @@
       switchTab("io");
       $("stdout").textContent = "";
       $("stderr-wrap").hidden = true;
-      const r = await api("/api/run", { code: editor.get(), input: $("stdin").value, lang });
+      const stdinText = $("stdin").value;
+      const r = await api("/api/run", { code: editor.get(), input: stdinText, lang });
       $("stdout").textContent = r.stdout;
       $("stderr").textContent = r.stderr;
       $("stderr-label").textContent = r.compile_error ? "컴파일 에러" : "에러 (stderr)";
       $("stderr-wrap").hidden = !r.stderr;
       setRunStatus(resultChips(r, lang));
       showAdvice([r], lang);
+      state.lastRun = {
+        problem: state.problem, input: stdinText, stdout: r.stdout,
+        ok: !r.compile_error && !r.timed_out && !r.output_exceeded && r.exit_code === 0,
+      };
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
     } finally {
@@ -423,8 +431,9 @@
     }
   }
 
+  // Judging also runs the problem's custom tests (saved first), after the samples.
   async function runJudge() {
-    if (state.busy || !state.problem || !state.samples.length || !langInfo().run) return;
+    if (state.busy || !state.problem || !(state.samples.length || state.tests.length) || !langInfo().run) return;
     setBusy(true, "채점 중…");
     hideAdvice();
     // A result only belongs to the problem, language and samples it was judged against.
@@ -435,10 +444,16 @@
     try {
       fixIndentTabs("채점");
       await flushAutoSave();
+      if (!(await saveTests())) {
+        notify("내 테스트를 저장하지 못해 채점을 멈췄습니다.");
+        return;
+      }
       if (!current()) return;
       switchTab("samples");
       renderSamples();
+      clearTestResults();
       const code = editor.get();
+      const tests = testsSnapshot();
       state.judged = null;
       const data = await api("/api/judge", { code, problem, lang });
       if (!current()) {
@@ -446,14 +461,25 @@
         return;
       }
       renderSamples(data.results, lang);
-      const all = data.passed === data.total;
+      renderTestResults(data.results, lang);
       const ce = data.results.length && data.results[0].status === "CE";
+      // Output-only tests are not passed or failed, but a crash or timeout in one still fails the run.
+      const broken = data.results.filter((r) => r.expected === null && r.status !== "RUN").length;
+      const all = data.passed === data.total && !broken;
+      const count = (kind, pred) => data.results.filter((r) => r.kind === kind && pred(r)).length;
+      const parts = [];
+      if (count("sample", () => true)) parts.push(`예제 ${count("sample", (r) => r.status === "AC")} / ${count("sample", () => true)} 통과`);
+      const checked = count("custom", (r) => r.expected !== null);
+      if (checked) parts.push(`내 테스트 ${count("custom", (r) => r.expected !== null && r.status === "AC")} / ${checked} 통과`);
+      if (data.ran) parts.push(`출력만 확인 ${data.ran}개${broken ? ` 중 ${broken}개 실패` : ""}`);
+      const label = ce ? "컴파일 에러" : !data.total ? (broken ? "실행 실패" : "실행됨") : all ? "맞았습니다!!" : "틀렸습니다";
+      const cls = ce ? "CE" : !data.total ? (broken ? "RE" : "RUN") : all ? "AC" : "WA";
       $("judge-summary").replaceChildren(
-        el("span", { class: `verdict ${ce ? "CE" : all ? "AC" : "WA"}`, text: ce ? "컴파일 에러" : all ? "맞았습니다!!" : "틀렸습니다" }),
-        ` 예제 ${data.passed} / ${data.total} 통과${spjNote()}`, ...maxUsage(data.results, lang));
-      setRunStatus(chip(ce ? "컴파일 에러" : `예제 ${data.passed}/${data.total}`, all ? "ok" : "bad"));
+        el("span", { class: `verdict ${cls}`, text: label }),
+        ` ${parts.join(" · ")}${spjNote()}`, ...maxUsage(data.results, lang));
+      setRunStatus(chip(ce ? "컴파일 에러" : `${data.passed}/${data.total}${data.ran ? ` +${data.ran}` : ""}`, all ? "ok" : "bad"));
       showAdvice(data.results, lang);
-      if (all) state.judged = { problem, lang, code };
+      if (all) state.judged = { problem, lang, code, tests };
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
     } finally {
@@ -507,11 +533,12 @@
     }
     const info = langInfo();
     const code = editor.get();
-    const passed = state.judged && state.judged.problem === n && state.judged.lang === lang && state.judged.code === code;
-    if ((state.samples.length || state.samplesLoading) && !passed) {
+    const j = state.judged;
+    const passed = j && j.problem === n && j.lang === lang && j.code === code && j.tests === testsSnapshot();
+    if ((state.samples.length || state.samplesLoading || state.tests.length) && !passed) {
       const ok = await showDialog("제출", [
-        el("p", { text: "예제를 아직 통과하지 않았어요. 그래도 제출할까요?" }),
-        el("p", { class: "muted", text: "마지막 채점 뒤에 코드가 바뀌었거나, 채점하지 않았거나, 통과하지 못한 예제가 있습니다." }),
+        el("p", { text: "예제와 내 테스트를 아직 모두 통과하지 않았어요. 그래도 제출할까요?" }),
+        el("p", { class: "muted", text: "마지막 채점 뒤에 코드나 내 테스트가 바뀌었거나, 채점하지 않았거나, 통과하지 못한 것이 있습니다." }),
       ], "그래도 제출");
       if (!ok || n !== state.problem) return;
     }
@@ -587,6 +614,7 @@
   function clearVerdicts() {
     hideAdvice();
     renderSamples();
+    clearTestResults();
     if (state.samples.length) {
       $("judge-summary").textContent = `예제 ${state.samples.length}개 — Ctrl+Shift+Enter로 채점${spjNote()}`;
     }
@@ -601,7 +629,7 @@
   function renderSamples(results, lang = state.lang) {
     const box = $("samples");
     box.replaceChildren();
-    $("sample-count").textContent = state.samples.length ? `(${state.samples.length})` : "";
+    updateSampleCount();
     const ce = results && results.length && results[0].status === "CE" ? results[0] : null;
     if (ce) {
       box.append(el("div", { class: "compile-error" },
@@ -628,6 +656,189 @@
       }
       box.append(el("div", { class: `sample ${r ? r.status : ""}` }, head, grid));
     });
+  }
+
+  // ---------------------------------------------------------------- custom tests (saved per problem on this PC)
+  const MAX_TESTS = 50;
+  const TESTS_SAVE_DELAY_MS = 500;
+  let testsTimer = 0;
+  let testsPending = false; // edits not yet sent to the server
+  let testsQueue = Promise.resolve(true);
+
+  const newTestId = () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+  // What a judge pass was measured against: editing any test means the pass no longer counts.
+  const testsSnapshot = () => JSON.stringify(state.tests.map((t) => [t.input, t.expected]));
+
+  function updateSampleCount() {
+    const s = state.samples.length, t = state.tests.length;
+    $("sample-count").textContent = s || t ? `(${s}${t ? ` + 내 ${t}` : ""})` : "";
+  }
+
+  function setTestsStatus(text, kind) {
+    const s = $("tests-status");
+    s.textContent = text;
+    s.className = kind === "bad" ? "bad" : "muted";
+  }
+
+  async function loadTests(n) {
+    clearTimeout(testsTimer);
+    testsPending = false;
+    state.tests = [];
+    state.testsProblem = n;
+    renderTests();
+    setTestsStatus("", "");
+    try {
+      const data = await api(`/api/tests/${n}`);
+      if (n !== state.testsProblem) return;
+      state.tests = data.tests || [];
+    } catch (e) {
+      if (n === state.testsProblem) setTestsStatus(`불러오지 못했습니다: ${e.message}`, "bad");
+    }
+    if (n === state.testsProblem) renderTests();
+  }
+
+  function scheduleTestsSave() {
+    testsPending = true;
+    setTestsStatus("저장 대기…", "");
+    clearTimeout(testsTimer);
+    testsTimer = setTimeout(saveTests, TESTS_SAVE_DELAY_MS);
+  }
+
+  // Send pending edits now (serialized). Resolves false when the server refused them.
+  function saveTests() {
+    clearTimeout(testsTimer);
+    if (!testsPending) return testsQueue;
+    testsPending = false;
+    const n = state.testsProblem;
+    const tests = state.tests.map((t) => ({ id: t.id, input: t.input, expected: t.expected }));
+    testsQueue = testsQueue.then(async () => {
+      try {
+        await api(`/api/tests/${n}`, { tests });
+        if (n === state.testsProblem && !testsPending) setTestsStatus("저장됨", "");
+        return true;
+      } catch (e) {
+        if (n === state.testsProblem) {
+          testsPending = true; // retried on the next edit, judge or problem switch
+          setTestsStatus(`저장 실패: ${e.message}`, "bad");
+        }
+        notify(`내 테스트를 저장하지 못했습니다: ${e.message}`, 10000);
+        return false;
+      }
+    });
+    return testsQueue;
+  }
+
+  function addTest(input = "", expected = null) {
+    if (!state.problem) { notify("먼저 문제 번호를 불러오세요."); return null; }
+    if (state.tests.length >= MAX_TESTS) { notify(`내 테스트는 ${MAX_TESTS}개까지 저장할 수 있습니다.`); return null; }
+    const t = { id: newTestId(), input, expected };
+    state.tests.push(t);
+    renderTests();
+    scheduleTestsSave();
+    return t;
+  }
+
+  // "테스트로 추가" on the I/O tab: the current input, plus the last output if the user wants it.
+  async function addTestFromInput() {
+    if (!state.problem) { notify("먼저 문제 번호를 불러오세요."); return; }
+    const input = $("stdin").value;
+    const run = state.lastRun;
+    let expected = null;
+    if (run && run.ok && run.problem === state.problem && run.input === input) {
+      const keep = await showDialog("테스트로 추가", [
+        el("p", { text: "출력도 기대 출력으로 저장할까요?" }),
+        el("pre", { text: run.stdout }),
+        el("p", { class: "muted", text: "입력만 저장하면 채점할 때 출력만 보여주고 맞았는지는 따지지 않아요." }),
+      ], "기대 출력으로 저장", "입력만 저장");
+      if (keep) expected = run.stdout;
+    }
+    if (addTest(input, expected)) notify(`내 테스트 ${state.tests.length}에 추가했어요. 예제 탭에서 편집하고 채점할 수 있어요.`);
+  }
+
+  function testCard(t, i) {
+    const input = el("textarea", { class: "mono test-input", spellcheck: "false", rows: "3", "aria-label": `테스트 ${i + 1} 입력` });
+    input.value = t.input;
+    const expected = el("textarea", {
+      class: "mono test-expected", spellcheck: "false", rows: "3", placeholder: "비우면 출력만 확인",
+      "aria-label": `테스트 ${i + 1} 기대 출력`,
+    });
+    expected.value = t.expected ?? "";
+    const badge = el("span", { class: "chip run-only", text: "출력만 확인" });
+    badge.hidden = t.expected !== null;
+    const result = el("div", { class: "test-result" });
+    const card = el("div", { class: "sample test-card", "data-id": t.id });
+    const edited = () => {
+      card.className = "sample test-card";
+      result.replaceChildren();
+      scheduleTestsSave();
+    };
+    input.addEventListener("input", () => { t.input = input.value; edited(); });
+    expected.addEventListener("input", () => {
+      t.expected = expected.value.trim() ? expected.value : null;
+      badge.hidden = t.expected !== null;
+      edited();
+    });
+    const head = el("div", { class: "sample-head" },
+      el("span", { class: "title", text: `테스트 ${i + 1}` }), badge,
+      el("span", { class: "spacer" }),
+      el("button", { class: "small", type: "button", text: "입력에 넣기", onclick: () => useSampleInput(t.input) }),
+      el("button", {
+        class: "small", type: "button", text: "삭제",
+        onclick: () => {
+          state.tests = state.tests.filter((x) => x !== t);
+          renderTests();
+          scheduleTestsSave();
+        },
+      }));
+    const grid = el("div", { class: "sample-grid" },
+      el("div", {}, el("div", { class: "field-label", text: "입력" }), input),
+      el("div", {}, el("div", { class: "field-label", text: "기대 출력" }), expected));
+    card.append(head, grid, result);
+    card.setExpected = (text) => {
+      expected.value = text;
+      expected.dispatchEvent(new Event("input"));
+    };
+    return card;
+  }
+
+  function renderTests() {
+    $("my-tests").replaceChildren(...state.tests.map(testCard));
+    $("test-count").textContent = state.tests.length ? `(${state.tests.length})` : "";
+    $("add-test").disabled = !state.problem || state.tests.length >= MAX_TESTS;
+    updateSampleCount();
+    updatePaneTestsNote();
+    setBusy(state.busy);
+  }
+
+  function clearTestResults() {
+    for (const card of $("my-tests").children) {
+      card.className = "sample test-card";
+      card.querySelector(".test-result").replaceChildren();
+    }
+  }
+
+  // Fill each test card's result area in place, so a textarea being edited keeps its focus.
+  function renderTestResults(results, lang) {
+    const cards = new Map([...$("my-tests").children].map((c) => [c.dataset.id, c]));
+    for (const r of results.filter((x) => x.kind === "custom")) {
+      const card = cards.get(r.id);
+      if (!card) continue;
+      card.className = `sample test-card ${r.status}`;
+      const parts = [el("div", { class: "sample-head" },
+        el("span", { class: `verdict ${r.status}`, text: r.verdict }), ...(r.compile_error ? [] : usageChips(r, lang)))];
+      if (r.status === "RUN") {
+        parts.push(el("div", { class: "field-label", text: "실제 출력" }), el("pre", { text: r.stdout }),
+          el("button", {
+            class: "small", type: "button", text: "이 출력을 기대 출력으로",
+            onclick: () => card.setExpected(r.stdout),
+          }));
+      } else if (r.status !== "AC" && r.status !== "CE") {
+        parts.push(el("div", { class: "field-label err", text: "실제 출력" }),
+          r.expected !== null ? diffPre(r.stdout, r.expected) : el("pre", { text: r.stdout }));
+        if (r.stderr) parts.push(el("div", { class: "field-label err", text: "stderr" }), el("pre", { class: "err", text: r.stderr }));
+      }
+      card.querySelector(".test-result").replaceChildren(...parts);
+    }
   }
 
   // ---------------------------------------------------------------- problem pane
@@ -743,7 +954,21 @@
     });
     body.replaceChildren(...parts);
     body.scrollTop = 0;
+    updatePaneTestsNote();
     typeset(body);
+  }
+
+  // "내 테스트 N개" after the samples in the problem pane.
+  function updatePaneTestsNote() {
+    const body = $("problem-body");
+    let note = body.querySelector(".pane-tests-note");
+    const n = state.problem === state.testsProblem ? state.tests.length : 0;
+    if (!n || !state.problemInfo) { if (note) note.remove(); return; }
+    if (!note) {
+      note = el("p", { class: "pane-tests-note mathjax_ignore" });
+      body.append(note);
+    }
+    note.textContent = `내 테스트 ${n}개 — 예제 탭에서 편집하고, ✓ 채점이 예제와 함께 돌려요.`;
   }
 
   async function loadProblemInfo(n, refresh) {
@@ -975,6 +1200,7 @@
       }
     }
     await flushAutoSave();
+    if (!(await saveTests())) notify("이전 문제의 내 테스트를 저장하지 못했습니다. 다시 열면 마지막으로 저장된 상태가 보여요.", 10000);
     let sol;
     try {
       sol = await chooseSolution(n);
@@ -985,6 +1211,7 @@
     }
     const note = stashEdits();
     state.title = "";
+    state.lastRun = null;
     applySolution(n, sol, note ? [note] : []);
     localStorage.setItem(LS_LAST, n);
     $("problem").value = n;
@@ -992,6 +1219,7 @@
     $("stdin").value = localStorage.getItem(lsInputKey(n)) || "";
     $("stdout").textContent = "";
     $("stderr-wrap").hidden = true;
+    loadTests(n);
     loadProblemInfo(n);
   }
 
@@ -1068,13 +1296,13 @@
   const dialog = $("dialog");
 
   // In-page dialog (window.confirm can freeze embedded browser panels). Resolves true on confirm.
-  function showDialog(title, body, confirmLabel) {
+  function showDialog(title, body, confirmLabel, cancelLabel) {
     $("dialog-title").textContent = title;
     $("dialog-body").replaceChildren(...body.filter(Boolean));
     $("dialog-confirm").hidden = !confirmLabel;
     if (confirmLabel) $("dialog-confirm").textContent = confirmLabel;
     $("dialog-cancel").hidden = false;
-    $("dialog-cancel").textContent = confirmLabel ? "취소" : "닫기";
+    $("dialog-cancel").textContent = cancelLabel || (confirmLabel ? "취소" : "닫기");
     if (!dialog.open) dialog.showModal();
     return new Promise((resolve) => {
       const done = (value) => {
@@ -1192,6 +1420,11 @@
   $("submit").addEventListener("click", submitSolution);
   $("publish").addEventListener("click", publish);
   $("refresh-samples").addEventListener("click", () => state.problem && loadProblemInfo(state.problem, true));
+  $("add-test").addEventListener("click", () => {
+    const t = addTest();
+    if (t) $("my-tests").lastElementChild.querySelector("textarea").focus();
+  });
+  $("save-as-test").addEventListener("click", addTestFromInput);
   $("stdin").addEventListener("input", persistInput);
   document.querySelectorAll(".tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   document.addEventListener("keydown", (e) => {
