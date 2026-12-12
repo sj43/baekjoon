@@ -2,19 +2,50 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
-  const STARTER = "import sys\n\n\ndef main():\n    read = sys.stdin.readline\n    write = sys.stdout.write\n    \n\n\nmain()\n";
   const LS_LAST = "boj-editor:last-problem";
   const LS_PANEL = "boj-editor:panel-height";
+  const LS_LANG = "boj-editor:language"; // default language: changes only when the user picks one
+  const LS_PROBLEM_W = "boj-editor:problem-w";
+  const LS_PROBLEM_COLLAPSED = "boj-editor:problem-collapsed";
   const lsInputKey = (n) => `boj-editor:stdin:${n || "scratch"}`;
-  const lsDraftKey = (n) => `boj-editor:draft:${n}`;
-  const TAB_WIDTH = 4;
+  // Python keeps the original key so drafts saved before languages existed still restore.
+  const lsDraftKey = (n, lang) => (lang === "py" ? `boj-editor:draft:${n}` : `boj-editor:draft:${n}:${lang}`);
+  const lsLangKey = (n) => `boj-editor:lang:${n}`; // language last picked for this problem
+  const TAB_WIDTH = 4; // Python: indentation tabs become this many spaces
+  const SUBMIT_URL = "https://www.acmicpc.net/submit/";
+  const PROBLEM_URL = "https://www.acmicpc.net/problem/";
+  const MATHJAX_URL = "https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-chtml.js";
+  const SPECIAL_JUDGE = "스페셜 저지";
+
+  // Used until /api/config answers (or when it cannot be reached).
+  const FALLBACK_LANGS = {
+    py: {
+      key: "py", name: "Python 3", boj_id: 28, ext: ".py", mode: "python", indent: 4,
+      starter: "import sys\n\n\ndef main():\n    read = sys.stdin.readline\n    write = sys.stdout.write\n    \n\n\nmain()\n",
+      run: true, run_reason: "", format: false, format_reason: "서버 설정을 불러오지 못했습니다.",
+    },
+  };
 
   const state = {
     problem: "",       // currently loaded problem number ("" = scratch buffer)
-    savedCode: STARTER,
+    title: "",
+    lang: "py",        // language of the code in the editor
+    langs: FALLBACK_LANGS,
+    savedCode: FALLBACK_LANGS.py.starter,
+    fileExists: false,
     samples: [],
+    samplesLoading: false, // the current problem's samples are being fetched
+    labels: [],
+    judged: null,      // {lang, code} of the last judge run where every sample passed
     busy: false,
   };
+  const langInfo = (lang = state.lang) => state.langs[lang] || FALLBACK_LANGS.py;
+  const fileName = (n = state.problem, lang = state.lang) => `${n}${langInfo(lang).ext}`;
+  const isPython = () => state.lang === "py";
+  function defaultLang() {
+    const lang = localStorage.getItem(LS_LANG);
+    return lang && state.langs[lang] ? lang : "py";
+  }
 
   // ---------------------------------------------------------------- indentation tabs
   // Expand tabs in a run of leading whitespace that starts at visual column `col`.
@@ -65,7 +96,9 @@
         styleActiveLine: true,
         viewportMargin: 50,
         extraKeys: {
-          Tab: (c) => c.somethingSelected() ? c.indentSelection("add") : c.replaceSelection("    ", "end"),
+          Tab: (c) => c.somethingSelected()
+            ? c.indentSelection("add")
+            : c.replaceSelection(" ".repeat(c.getOption("indentUnit")), "end"),
           "Shift-Tab": (c) => c.indentSelection("subtract"),
           "Ctrl-/": "toggleComment",
           "Cmd-/": "toggleComment",
@@ -75,11 +108,12 @@
           "Shift-Cmd-Enter": () => runJudge(),
           "Ctrl-S": () => save(),
           "Cmd-S": () => save(),
+          "Shift-Alt-F": () => formatCode(),
         },
       });
-      // Pasted/dropped text: convert indentation tabs before they reach the buffer.
+      // Pasted/dropped Python: convert indentation tabs before they reach the buffer (TabError).
       cm.on("beforeChange", (c, change) => {
-        if ((change.origin !== "paste" && change.origin !== "drop") || !change.update) return;
+        if (!isPython() || (change.origin !== "paste" && change.origin !== "drop") || !change.update) return;
         const prefix = c.getLine(change.from.line).slice(0, change.from.ch);
         let fixed = 0;
         const lines = change.text.map((line, i) => {
@@ -105,6 +139,21 @@
         focus: () => cm.focus(),
         refresh: () => cm.refresh(),
         setCursor: (line, ch) => cm.setCursor({ line, ch }),
+        setLanguage: (info) => {
+          cm.setOption("mode", info.mode);
+          cm.setOption("indentUnit", info.indent);
+          cm.setOption("tabSize", info.indent);
+        },
+        // Replace the whole buffer as one change, so a single Ctrl+Z restores it; keep the cursor's line.
+        replaceAll: (text) => {
+          const cur = cm.getCursor();
+          const last = cm.lastLine();
+          cm.operation(() => {
+            cm.replaceRange(text, { line: 0, ch: 0 }, { line: last, ch: cm.getLine(last).length }, "format");
+            const line = Math.min(cur.line, cm.lastLine());
+            cm.setCursor({ line, ch: Math.min(cur.ch, cm.getLine(line).length) });
+          });
+        },
         // Rewrite indentation tabs in place (one undo step); returns the number of lines changed.
         detabIndent: () => {
           let fixed = 0;
@@ -120,12 +169,12 @@
         },
       };
     }
-    // Fallback when the CDN is unreachable: a plain textarea with 4-space tabs.
+    // Fallback when the CDN is unreachable: a plain textarea with space indentation.
     textarea.addEventListener("keydown", (e) => {
       if (e.key === "Tab") {
         e.preventDefault();
         const s = textarea.selectionStart;
-        textarea.setRangeText("    ", s, textarea.selectionEnd, "end");
+        textarea.setRangeText(" ".repeat(langInfo().indent), s, textarea.selectionEnd, "end");
         textarea.dispatchEvent(new Event("input"));
       }
     });
@@ -138,6 +187,18 @@
       setCursor: (line, ch) => {
         const lines = textarea.value.split("\n");
         const pos = lines.slice(0, line).reduce((n, l) => n + l.length + 1, 0) + ch;
+        textarea.setSelectionRange(pos, pos);
+      },
+      setLanguage: () => {},
+      replaceAll: (text) => {
+        const pos = Math.min(textarea.selectionStart, text.length);
+        textarea.focus();
+        textarea.select();
+        // execCommand keeps the browser's own undo history; assignment is the last resort.
+        if (!document.execCommand("insertText", false, text)) {
+          textarea.value = text;
+          textarea.dispatchEvent(new Event("input"));
+        }
         textarea.setSelectionRange(pos, pos);
       },
       detabIndent: () => {
@@ -186,13 +247,14 @@
     if (!state.problem) {
       s.textContent = "임시 코드 (문제 번호를 불러오면 저장 가능)";
       s.className = "save-state muted";
+      document.title = "BOJ Editor";
       return;
     }
     const dirty = isDirty();
-    const name = `${state.problem}.py`;
+    const name = fileName();
     s.textContent = dirty ? `● ${name} 수정됨` : state.fileExists ? `${name} 저장됨` : `${name} 새 파일 (저장 전)`;
     s.className = "save-state " + (dirty ? "dirty" : "muted");
-    document.title = `${dirty ? "● " : ""}${state.problem}.py - BOJ Python3 Editor`;
+    document.title = `${dirty ? "● " : ""}${name}${state.title ? ` · ${state.title}` : ""} - BOJ Editor`;
   }
 
   function setRunStatus(content) {
@@ -202,8 +264,10 @@
 
   function setBusy(busy, label) {
     state.busy = busy;
-    $("run").disabled = busy;
-    $("judge").disabled = busy || !state.samples.length;
+    const canRun = langInfo().run;
+    $("run").disabled = busy || !canRun;
+    $("judge").disabled = busy || !canRun || !state.problem || !state.samples.length;
+    $("submit").disabled = busy || !state.problem;
     if (busy) setRunStatus(el("span", { class: "muted", text: label }));
   }
 
@@ -215,32 +279,62 @@
   function chip(text, kind) { return el("span", { class: `chip ${kind || ""}`, text }); }
 
   let noticeTimer = 0;
-  function notify(message) {
+  function notify(message, ms = 5000) {
     const n = $("notice");
     n.textContent = message;
     n.hidden = false;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => { n.hidden = true; }, 5000);
+    noticeTimer = setTimeout(() => { n.hidden = true; }, ms);
   }
 
-  // Called before Run/Judge/Save so hidden tabs can never cause a TabError.
+  // Called before Run/Judge/Save so hidden tabs can never cause a TabError (Python only).
   function fixIndentTabs(action) {
+    if (!isPython()) return;
     const fixed = editor.detabIndent();
     if (fixed) notify(`${action} 전에 들여쓰기 탭 ${fixed}줄을 공백 ${TAB_WIDTH}칸으로 바꿨습니다.`);
   }
 
-  // Unsaved edits survive a page reload.
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Embedded or insecure contexts may block the async clipboard; fall back to a hidden textarea.
+      const ta = el("textarea", { class: "clipboard-helper", "aria-hidden": "true" });
+      ta.value = text;
+      document.body.append(ta);
+      ta.select();
+      let ok = false;
+      try { ok = document.execCommand("copy"); } catch { ok = false; }
+      ta.remove();
+      return ok;
+    }
+  }
+
+  // Unsaved edits survive a page reload, a language switch and a problem switch.
   let draftTimer = 0;
+  function writeDraftNow() {
+    clearTimeout(draftTimer);
+    if (!state.problem) return;
+    const key = lsDraftKey(state.problem, state.lang);
+    if (isDirty()) localStorage.setItem(key, editor.get());
+    else localStorage.removeItem(key);
+  }
   function persistDraft() {
     clearTimeout(draftTimer);
-    draftTimer = setTimeout(() => {
-      if (!state.problem) return;
-      if (isDirty()) localStorage.setItem(lsDraftKey(state.problem), editor.get());
-      else localStorage.removeItem(lsDraftKey(state.problem));
-    }, 300);
+    draftTimer = setTimeout(writeDraftNow, 300);
+  }
+  // Keep the current buffer's unsaved edits as a draft before the editor shows other code.
+  // A clean buffer still flushes, so a pending draft of an undone edit is removed now.
+  function stashEdits() {
+    if (!state.problem) return null;
+    const dirty = isDirty();
+    writeDraftNow();
+    return dirty ? `${fileName()}의 저장하지 않은 수정은 임시 저장해 두었습니다.` : null;
   }
 
   function resultChips(r) {
+    if (r.compile_error) return [chip("컴파일 에러", "bad")];
     const chips = [];
     if (r.timed_out) chips.push(chip(`시간 초과 (${r.timeout_sec}s)`, "bad"));
     else if (r.output_exceeded) chips.push(chip("출력 초과", "bad"));
@@ -251,17 +345,19 @@
 
   // ---------------------------------------------------------------- run
   async function runCustom() {
-    if (state.busy) return;
-    fixIndentTabs("실행");
-    await flushAutoSave();
-    switchTab("io");
+    if (state.busy || !langInfo().run) return;
+    // Busy before the auto-save await, so a repeated shortcut cannot start a second run.
     setBusy(true, "실행 중…");
-    $("stdout").textContent = "";
-    $("stderr-wrap").hidden = true;
     try {
-      const r = await api("/api/run", { code: editor.get(), input: $("stdin").value });
+      fixIndentTabs("실행");
+      await flushAutoSave();
+      switchTab("io");
+      $("stdout").textContent = "";
+      $("stderr-wrap").hidden = true;
+      const r = await api("/api/run", { code: editor.get(), input: $("stdin").value, lang: state.lang });
       $("stdout").textContent = r.stdout;
       $("stderr").textContent = r.stderr;
+      $("stderr-label").textContent = r.compile_error ? "컴파일 에러" : "에러 (stderr)";
       $("stderr-wrap").hidden = !r.stderr;
       setRunStatus(resultChips(r));
     } catch (e) {
@@ -272,20 +368,34 @@
   }
 
   async function runJudge() {
-    if (state.busy || !state.problem || !state.samples.length) return;
-    fixIndentTabs("채점");
-    await flushAutoSave();
-    switchTab("samples");
+    if (state.busy || !state.problem || !state.samples.length || !langInfo().run) return;
     setBusy(true, "채점 중…");
-    renderSamples();
+    // A result only belongs to the problem, language and samples it was judged against.
+    const problem = state.problem;
+    const lang = state.lang;
+    const samples = state.samples;
+    const current = () => problem === state.problem && lang === state.lang && samples === state.samples;
     try {
-      const data = await api("/api/judge", { code: editor.get(), problem: state.problem });
+      fixIndentTabs("채점");
+      await flushAutoSave();
+      if (!current()) return;
+      switchTab("samples");
+      renderSamples();
+      const code = editor.get();
+      state.judged = null;
+      const data = await api("/api/judge", { code, problem, lang });
+      if (!current()) {
+        notify("채점하는 동안 문제, 언어나 예제가 바뀌어 결과를 표시하지 않았습니다.");
+        return;
+      }
       renderSamples(data.results);
       const all = data.passed === data.total;
+      const ce = data.results.length && data.results[0].status === "CE";
       $("judge-summary").replaceChildren(
-        el("span", { class: `verdict ${all ? "AC" : "WA"}`, text: all ? "맞았습니다!!" : "틀렸습니다" }),
-        ` 예제 ${data.passed} / ${data.total} 통과`);
-      setRunStatus(chip(`예제 ${data.passed}/${data.total}`, all ? "ok" : "bad"));
+        el("span", { class: `verdict ${ce ? "CE" : all ? "AC" : "WA"}`, text: ce ? "컴파일 에러" : all ? "맞았습니다!!" : "틀렸습니다" }),
+        ` 예제 ${data.passed} / ${data.total} 통과${spjNote()}`);
+      setRunStatus(chip(ce ? "컴파일 에러" : `예제 ${data.passed}/${data.total}`, all ? "ok" : "bad"));
+      if (all) state.judged = { problem, lang, code };
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
     } finally {
@@ -293,7 +403,100 @@
     }
   }
 
-  // ---------------------------------------------------------------- samples
+  // ---------------------------------------------------------------- format
+  let formatting = false;
+  async function formatCode() {
+    const info = langInfo();
+    if (!info.format) { notify(info.format_reason || "이 언어는 정렬할 수 없습니다."); return; }
+    if (formatting) return;
+    formatting = true;
+    $("format").disabled = true;
+    const code = editor.get();
+    const problem = state.problem;
+    const lang = state.lang;
+    try {
+      const data = await api("/api/format", { code, lang });
+      if (problem !== state.problem || lang !== state.lang || editor.get() !== code) {
+        notify("정렬하는 동안 코드가 바뀌어 결과를 적용하지 않았습니다.");
+      } else if (data.code === code) {
+        notify("이미 정렬되어 있습니다.");
+      } else {
+        editor.replaceAll(data.code);
+        notify("정렬했습니다. Ctrl+Z로 되돌릴 수 있습니다.");
+      }
+    } catch (e) {
+      // The editor is left exactly as it was.
+      notify(`정렬 실패: ${e.message}`, 10000);
+    } finally {
+      formatting = false;
+      $("format").disabled = !langInfo().format;
+    }
+  }
+
+  // ---------------------------------------------------------------- submit
+  async function submitSolution() {
+    if (!state.problem || state.busy) return;
+    const n = state.problem;
+    const lang = state.lang;
+    if ((isDirty() || !state.fileExists) && !(await save())) {
+      notify("저장하지 못해 제출을 멈췄습니다.");
+      return;
+    }
+    if (n !== state.problem || lang !== state.lang) return;
+    if (isDirty()) {
+      notify("저장하는 동안 코드가 바뀌어 제출을 멈췄습니다. 다시 제출을 누르세요.");
+      return;
+    }
+    const info = langInfo();
+    const code = editor.get();
+    const passed = state.judged && state.judged.problem === n && state.judged.lang === lang && state.judged.code === code;
+    if ((state.samples.length || state.samplesLoading) && !passed) {
+      const ok = await showDialog("제출", [
+        el("p", { text: "예제를 아직 통과하지 않았어요. 그래도 제출할까요?" }),
+        el("p", { class: "muted", text: "마지막 채점 뒤에 코드가 바뀌었거나, 채점하지 않았거나, 통과하지 못한 예제가 있습니다." }),
+      ], "그래도 제출");
+      if (!ok || n !== state.problem) return;
+    }
+    const copied = await copyText(code);
+    const url = `${SUBMIT_URL}${n}`;
+    const copyMsg = copied
+      ? "코드를 복사했어요."
+      : "클립보드에 복사하지 못했어요. 에디터에서 Ctrl+A, Ctrl+C로 복사하세요.";
+    const how = `제출 페이지에서 언어 ${info.name}을(를) 고르고 소스 코드에 Ctrl+V 하세요.`;
+    // A visible link too, in case the new tab opened somewhere unexpected.
+    setRunStatus([
+      chip(copied ? "코드 복사됨" : "복사 실패", copied ? "ok" : "bad"),
+      el("a", { class: "chip chip-link", href: url, target: "_blank", rel: "noopener noreferrer", text: `${n}번 제출 페이지 ↗` }),
+    ]);
+    if (openInNewTab(url)) {
+      notify(`${copyMsg} ${how}`, 15000);
+      return;
+    }
+    // Embedded browser panels (such as this app's browser canvas) block every new tab.
+    const here = await showDialog("새 탭을 열 수 없습니다", [
+      el("p", { class: copied ? "ok" : "bad", text: copyMsg }),
+      el("p", { text: "이 브라우저는 새 탭을 막고 있습니다 (앱의 브라우저 패널 등). 아래 주소를 평소 쓰는 브라우저에서 열거나, 이 창에서 열어 제출한 뒤 뒤로 가기로 에디터에 돌아오세요. 코드는 이미 저장했습니다." }),
+      el("pre", { text: url }),
+      el("p", { class: "muted", text: how }),
+    ], "이 창에서 열기");
+    if (here) location.assign(url);
+  }
+
+  // Open `url` in a new tab without giving it a handle on this page. Returns false when the
+  // browser blocked it ("noopener" would make window.open return null even on success).
+  function openInNewTab(url) {
+    const tab = window.open("about:blank", "_blank");
+    if (!tab) return false;
+    try {
+      tab.opener = null;
+      tab.location.replace(url);
+    } catch {
+      tab.location = url;
+    }
+    return true;
+  }
+
+  // ---------------------------------------------------------------- samples tab
   function normLines(text) {
     const lines = text.replace(/\r\n?/g, "\n").split("\n").map((l) => l.replace(/\s+$/, ""));
     while (lines.length && lines[lines.length - 1] === "") lines.pop();
@@ -311,25 +514,38 @@
     return pre;
   }
 
+  const spjNote = () => (state.labels.includes(SPECIAL_JUDGE) ? " · 출력이 달라도 맞을 수 있는 문제예요" : "");
+
+  function useSampleInput(text) {
+    $("stdin").value = text;
+    persistInput();
+    switchTab("io");
+  }
+
   function renderSamples(results) {
     const box = $("samples");
     box.replaceChildren();
     $("sample-count").textContent = state.samples.length ? `(${state.samples.length})` : "";
+    const ce = results && results.length && results[0].status === "CE" ? results[0] : null;
+    if (ce) {
+      box.append(el("div", { class: "compile-error" },
+        el("div", { class: "field-label err", text: "컴파일 에러" }), el("pre", { class: "err", text: ce.stderr })));
+    }
     state.samples.forEach((s, i) => {
       const r = results && results[i];
       const head = el("div", { class: "sample-head" },
         el("span", { class: "title", text: `예제 ${i + 1}` }),
         r ? el("span", { class: `verdict ${r.status}`, text: r.verdict }) : null,
-        r ? chip(`${r.elapsed_ms} ms`) : null,
+        r && !ce ? chip(`${r.elapsed_ms} ms`) : null,
         el("span", { class: "spacer" }),
         el("button", {
           class: "small", text: "입력에 넣기", title: "이 예제 입력을 입력 탭에 복사",
-          onclick: () => { $("stdin").value = s.input; persistInput(); switchTab("io"); },
+          onclick: () => useSampleInput(s.input),
         }));
       const grid = el("div", { class: "sample-grid" },
         el("div", {}, el("div", { class: "field-label", text: "입력" }), el("pre", { text: s.input })),
         el("div", {}, el("div", { class: "field-label", text: "기대 출력" }), el("pre", { text: s.output })));
-      if (r && r.status !== "AC") {
+      if (r && !ce && r.status !== "AC") {
         grid.append(el("div", {}, el("div", { class: "field-label err", text: "실제 출력" }), diffPre(r.stdout, s.output)));
         if (r.stderr) grid.append(el("div", {}, el("div", { class: "field-label err", text: "stderr" }), el("pre", { class: "err", text: r.stderr })));
       }
@@ -337,34 +553,297 @@
     });
   }
 
-  async function loadSamples(n, refresh) {
+  // ---------------------------------------------------------------- problem pane
+  let mathJaxReady = null;
+  let typesetQueue = Promise.resolve();
+
+  function loadMathJax() {
+    if (mathJaxReady) return mathJaxReady;
+    window.MathJax = {
+      // Statements come from acmicpc.net: the safe filter drops \href links (a scheme split by a tab
+      // slips past protocol checks) and keeps \style and \cssId from page-covering styles or ids that
+      // shadow our controls.
+      loader: { load: ["ui/safe"] },
+      tex: {
+        inlineMath: [["$", "$"], ["\\(", "\\)"]],
+        displayMath: [["$$", "$$"], ["\\[", "\\]"]],
+        processEscapes: true,
+      },
+      options: {
+        ignoreHtmlClass: "mathjax_ignore",
+        safeOptions: { allow: { URLs: "none", classes: "safe", cssIDs: "safe", styles: "safe" } },
+      },
+      startup: { typeset: false },
+    };
+    mathJaxReady = new Promise((resolve, reject) => {
+      const script = el("script", { src: MATHJAX_URL, async: "" });
+      script.onload = () => window.MathJax.startup.promise.then(resolve, reject);
+      script.onerror = reject;
+      document.head.append(script);
+    });
+    return mathJaxReady;
+  }
+
+  // Typeset only the problem pane. Without MathJax (offline) the TeX source stays readable.
+  function typeset(node) {
+    typesetQueue = typesetQueue
+      .then(() => loadMathJax())
+      .then(() => window.MathJax.typesetPromise([node]))
+      .catch(() => {});
+  }
+
+  function typesetClear(node) {
+    if (window.MathJax && typeof window.MathJax.typesetClear === "function") window.MathJax.typesetClear([node]);
+  }
+
+  function renderProblemHeader(n, p) {
+    const link = $("problem-link");
+    link.href = `${PROBLEM_URL}${n}`;
+    link.title = "acmicpc.net에서 원문 보기";
+    link.textContent = p && p.title ? `${n}번: ${p.title}` : `${n}번 문제`;
+    $("problem-limits").textContent = p
+      ? [p.time_limit && `시간 ${p.time_limit}`, p.memory_limit && `메모리 ${p.memory_limit}`].filter(Boolean).join(" · ")
+      : "";
+    $("problem-labels").replaceChildren(...((p && p.labels) || []).map((l) => el("span", { class: "badge", text: l })));
+  }
+
+  function paneMessage(text, cls = "pane-empty") {
+    return el("p", { class: cls, text });
+  }
+
+  function htmlBlock(cls, html) {
+    const div = el("div", { class: cls });
+    div.innerHTML = html; // already sanitized by the server (statement.sanitize_html)
+    return div;
+  }
+
+  function paneSampleBlock(title, text, isInput) {
+    return el("div", { class: "pane-sample-block" },
+      el("div", { class: "pane-sample-head" },
+        el("h4", { text: title }),
+        isInput ? el("button", { class: "small", type: "button", text: "입력에 넣기", title: "입력 탭의 stdin에 넣기", onclick: () => useSampleInput(text) }) : null,
+        el("button", {
+          class: "small", type: "button", text: "복사",
+          onclick: async () => notify((await copyText(text)) ? `${title}을(를) 복사했습니다.` : "복사하지 못했습니다."),
+        })),
+      el("pre", { text }));
+  }
+
+  function renderProblem(n, p) {
+    renderProblemHeader(n, p);
+    const body = $("problem-body");
+    typesetClear(body);
+    const parts = [];
+    if (p.error) {
+      parts.push(paneMessage(p.error, "pane-error"),
+        el("p", {}, el("a", { href: `${PROBLEM_URL}${n}`, target: "_blank", rel: "noopener noreferrer", text: "acmicpc.net에서 문제 보기 ↗" })));
+    } else if (!(p.sections || []).length) {
+      parts.push(paneMessage("문제 본문이 없습니다. 예제 탭의 ↻ 새로고침으로 다시 가져오거나 원문 링크를 여세요."));
+    }
+    for (const s of p.sections || []) {
+      parts.push(el("section", { class: "pane-section" }, el("h3", { text: s.heading }), htmlBlock("problem-html", s.html)));
+    }
+    (p.samples || []).forEach((s, i) => {
+      const box = el("section", { class: "pane-section pane-sample" },
+        el("div", { class: "pane-sample-io mathjax_ignore" },
+          paneSampleBlock(`예제 입력 ${i + 1}`, s.input, true),
+          paneSampleBlock(`예제 출력 ${i + 1}`, s.output, false)));
+      if (s.explain) box.append(htmlBlock("problem-html sample-explain", s.explain));
+      parts.push(box);
+    });
+    body.replaceChildren(...parts);
+    body.scrollTop = 0;
+    typeset(body);
+  }
+
+  async function loadProblemInfo(n, refresh) {
+    // A pass only counts against the samples it was judged on.
     state.samples = [];
+    state.samplesLoading = true;
+    state.judged = null;
+    state.labels = [];
     renderSamples();
-    $("judge").disabled = true;
+    setBusy(state.busy);
     $("refresh-samples").hidden = false;
     $("judge-summary").textContent = "예제 불러오는 중…";
+    if (!refresh) {
+      renderProblemHeader(n, null);
+      typesetClear($("problem-body"));
+      $("problem-body").replaceChildren(paneMessage("문제를 불러오는 중…"));
+    }
     try {
       const p = await api(`/api/problem/${n}${refresh ? "?refresh=1" : ""}`);
       if (n !== state.problem) return;
-      if (p.title) {
-        $("problem-link").textContent = `${n}번: ${p.title}`;
-        document.title = `${n}번: ${p.title}`;
-      }
-      $("problem-limits").textContent = [p.time_limit && `시간 ${p.time_limit}`, p.memory_limit && `메모리 ${p.memory_limit}`]
-        .filter(Boolean).join(" · ");
+      state.title = p.title || "";
       state.samples = p.samples || [];
+      state.judged = null;
+      state.labels = p.labels || [];
+      renderProblem(n, p);
       renderSamples();
-      $("judge-summary").textContent = p.error
+      $("judge-summary").textContent = (p.error
         ? `${p.error} (입력 탭에서 직접 입력해 실행할 수 있습니다)`
-        : state.samples.length ? `예제 ${state.samples.length}개${p.cached ? " (캐시)" : ""} — Ctrl+Shift+Enter로 채점` : "예제가 없습니다.";
+        : state.samples.length ? `예제 ${state.samples.length}개${p.cached ? " (캐시)" : ""} — Ctrl+Shift+Enter로 채점` : "예제가 없습니다.") + spjNote();
       if (state.samples.length && !$("stdin").value) {
         $("stdin").value = state.samples[0].input;
       }
     } catch (e) {
+      if (n !== state.problem) return;
+      $("problem-body").replaceChildren(paneMessage(`문제를 불러오지 못했습니다: ${e.message}`, "pane-error"));
       $("judge-summary").textContent = `예제를 불러오지 못했습니다: ${e.message}`;
     } finally {
+      if (n === state.problem) state.samplesLoading = false;
       setBusy(state.busy);
       updateSaveState();
+    }
+  }
+
+  function setProblemCollapsed(collapsed, remember = true) {
+    $("layout").classList.toggle("problem-collapsed", collapsed);
+    $("problem-expand").hidden = !collapsed;
+    if (remember) localStorage.setItem(LS_PROBLEM_COLLAPSED, collapsed ? "1" : "0");
+    editor.refresh();
+  }
+
+  function initProblemPane() {
+    makeSplitter($("problem-splitter"), $("layout"), LS_PROBLEM_W, "--problem-w", (ev, box) => {
+      const w = Math.min(Math.max(ev.clientX - box.left, 220), box.width - 320);
+      return `${((w / box.width) * 100).toFixed(1)}%`;
+    });
+    setProblemCollapsed(localStorage.getItem(LS_PROBLEM_COLLAPSED) === "1", false);
+    $("problem-collapse").addEventListener("click", () => setProblemCollapsed(true));
+    $("problem-expand").addEventListener("click", () => setProblemCollapsed(false));
+  }
+
+  // ---------------------------------------------------------------- languages
+  function populateLanguages() {
+    $("language").replaceChildren(...Object.values(state.langs).map((l) => el("option", { value: l.key, text: l.name })));
+    $("language").value = state.lang;
+  }
+
+  function applyLanguageUi() {
+    const info = langInfo();
+    $("language").value = state.lang;
+    editor.setLanguage(info);
+    const runHelp = info.run ? "" : `${info.run_reason} — 설치 방법은 tools/editor/README.md`;
+    $("run").title = info.run ? "입력으로 실행 (Ctrl+Enter)" : runHelp;
+    $("judge").title = info.run ? "예제 전체 채점 (Ctrl+Shift+Enter)" : runHelp;
+    $("format").disabled = !info.format || formatting;
+    $("format").title = info.format ? "코드 정렬 (Shift+Alt+F)" : info.format_reason;
+    setBusy(state.busy);
+  }
+
+  async function loadConfig() {
+    try {
+      const c = await api("/api/config");
+      if (Array.isArray(c.languages) && c.languages.length) {
+        state.langs = Object.fromEntries(c.languages.map((l) => [l.key, l]));
+      }
+      const cpp = state.langs.cpp;
+      $("footer").textContent = [
+        `Python ${c.python_version}`,
+        cpp && `g++ ${cpp.run ? "사용 가능" : "없음"}`,
+        `시간 제한 ${c.timeout}s`,
+        `저장 위치 ${c.root}`,
+      ].filter(Boolean).join(" · ");
+      $("footer").title = c.python;
+    } catch {
+      // keep the built-in Python 3 definition
+    }
+    populateLanguages();
+    applyLanguageUi();
+  }
+
+  // Which language to open a problem in: the only language it has a file in; else (both or
+  // none) the language last picked for it, then the default language.
+  async function chooseSolution(n) {
+    const def = defaultLang();
+    let sol = await api(`/api/solution/${n}?lang=${def}`);
+    const have = [...(sol.exists ? [def] : []), ...(sol.others || [])].filter((l) => state.langs[l]);
+    let lang = def;
+    if (have.length === 1) {
+      lang = have[0];
+    } else if (have.length > 1) {
+      const last = localStorage.getItem(lsLangKey(n));
+      lang = have.includes(last) ? last : have.includes(def) ? def : have[0];
+    }
+    if (lang !== sol.lang) sol = await api(`/api/solution/${n}?lang=${lang}`);
+    return sol;
+  }
+
+  // Show a solution file (or its unsaved draft) in the editor.
+  function applySolution(n, sol, notes = []) {
+    const lang = state.langs[sol.lang] ? sol.lang : "py";
+    const draft = localStorage.getItem(lsDraftKey(n, lang));
+    const restored = draft !== null && draft !== sol.code;
+    let text = restored ? draft : sol.code;
+    let detabbed = 0;
+    if (lang === "py") {
+      const converted = detabText(text);
+      text = converted.text;
+      detabbed = converted.lines;
+    }
+    state.problem = n;
+    state.lang = lang;
+    state.fileExists = sol.exists;
+    state.savedCode = sol.code;
+    state.judged = null;
+    applyLanguageUi();
+    editor.set(text);
+    setRunStatus(sol.exists ? chip(`${fileName()} 열림`) : chip(`새 파일 ${fileName()}`, "warn"));
+    if (restored) notes.push("저장하지 않은 초안을 복원했습니다.");
+    if (detabbed) notes.push(`들여쓰기 탭 ${detabbed}줄을 공백 ${TAB_WIDTH}칸으로 바꿨습니다 (저장 시 반영).`);
+    if (notes.length) notify(notes.join(" "), 8000);
+    updateSaveState();
+    editor.focus();
+    if (!sol.exists && !restored) cursorToTemplateBody();
+  }
+
+  async function onLanguagePicked() {
+    const lang = $("language").value;
+    if (!state.langs[lang]) return;
+    localStorage.setItem(LS_LANG, lang);
+    if (state.problem) localStorage.setItem(lsLangKey(state.problem), lang);
+    await switchLanguage(lang);
+  }
+
+  async function switchLanguage(lang) {
+    if (lang === state.lang) return;
+    if (!state.problem) {
+      // Scratch buffer: swap in the new template only if the old one is untouched.
+      const untouched = !isDirty();
+      state.lang = lang;
+      state.savedCode = langInfo().starter;
+      state.judged = null;
+      applyLanguageUi();
+      if (untouched) {
+        editor.set(state.savedCode);
+        cursorToTemplateBody();
+      }
+      updateSaveState();
+      return;
+    }
+    const n = state.problem;
+    $("language").disabled = true;
+    try {
+      await flushAutoSave();
+      let sol;
+      try {
+        sol = await api(`/api/solution/${n}?lang=${lang}`);
+      } catch (e) {
+        notify(`불러오기 실패: ${e.message}`);
+        $("language").value = state.lang;
+        return;
+      }
+      if (n !== state.problem) return;
+      const note = stashEdits();
+      applySolution(n, sol, note ? [note] : []);
+      // The other language's verdicts don't belong to this solution.
+      renderSamples();
+      if (state.samples.length) {
+        $("judge-summary").textContent = `예제 ${state.samples.length}개 — Ctrl+Shift+Enter로 채점${spjNote()}`;
+      }
+    } finally {
+      $("language").disabled = false;
     }
   }
 
@@ -372,52 +851,40 @@
   async function loadProblem(n) {
     n = String(n || "").trim();
     if (!/^[1-9][0-9]{0,5}$/.test(n)) {
-      alert("문제 번호를 정확히 입력하세요.");
+      notify("문제 번호를 정확히 입력하세요.");
       return;
     }
-    if (n === state.problem && !isDirty()) { loadSamples(n); return; }
-    if (n !== state.problem) await flushAutoSave();
-    if (isDirty()) {
-      if (!confirm("저장하지 않은 변경 사항이 있습니다. 버리고 다른 문제를 열까요?")) {
+    if (n === state.problem) { loadProblemInfo(n); return; }
+    // Scratch code has no file or draft to come back from, so opening a problem would lose it.
+    if (!state.problem && isDirty()) {
+      const discard = await showDialog("임시 코드 버리기", [
+        el("p", { text: "문제를 열면 지금 작성한 임시 코드가 사라집니다. 버리고 문제를 열까요?" }),
+        el("p", { class: "muted", text: "코드를 남기려면 취소한 뒤 복사해 두세요." }),
+      ], "버리고 열기");
+      if (!discard) {
         $("problem").value = state.problem;
         return;
       }
-      if (state.problem) localStorage.removeItem(lsDraftKey(state.problem));
     }
+    await flushAutoSave();
     let sol;
     try {
-      sol = await api(`/api/solution/${n}`);
+      sol = await chooseSolution(n);
     } catch (e) {
-      alert(`불러오기 실패: ${e.message}`);
+      notify(`불러오기 실패: ${e.message}`);
+      $("problem").value = state.problem;
       return;
     }
-    const draft = localStorage.getItem(lsDraftKey(n));
-    const restored = draft !== null && draft !== sol.code;
-    const converted = detabText(restored ? draft : sol.code);
-    state.problem = n;
-    state.fileExists = sol.exists;
-    state.savedCode = sol.code;
-    editor.set(converted.text);
+    const note = stashEdits();
+    state.title = "";
+    applySolution(n, sol, note ? [note] : []);
     localStorage.setItem(LS_LAST, n);
     $("problem").value = n;
     $("save").disabled = false;
-    const link = $("problem-link");
-    link.href = `https://www.acmicpc.net/problem/${n}`;
-    link.textContent = `${n}번 문제 보기`;
-    link.hidden = false;
-    $("problem-limits").textContent = "";
     $("stdin").value = localStorage.getItem(lsInputKey(n)) || "";
     $("stdout").textContent = "";
     $("stderr-wrap").hidden = true;
-    setRunStatus(sol.exists ? chip(`${n}.py 열림`) : chip(`새 파일 ${n}.py`, "warn"));
-    const notes = [];
-    if (restored) notes.push("저장하지 않은 초안을 복원했습니다.");
-    if (converted.lines) notes.push(`들여쓰기 탭 ${converted.lines}줄을 공백 ${TAB_WIDTH}칸으로 바꿨습니다 (저장 시 반영).`);
-    if (notes.length) notify(notes.join(" "));
-    updateSaveState();
-    editor.focus();
-    if (!sol.exists && !restored) cursorToTemplateBody();
-    loadSamples(n);
+    loadProblemInfo(n);
   }
 
   // Put the cursor on the blank indented line inside main() of the starter template.
@@ -431,36 +898,36 @@
   let saveQueue = Promise.resolve(true);
   function save(opts = {}) {
     if (!state.problem) {
-      if (!opts.auto) alert("먼저 문제 번호를 불러오세요. 저장 위치: <문제번호>.py");
+      if (!opts.auto) notify(`먼저 문제 번호를 불러오세요. 저장 위치: <문제 번호>${langInfo().ext}`);
       return Promise.resolve(false);
     }
     clearTimeout(autoSaveTimer);
-    saveQueue = saveQueue.then(() => doSave(opts), () => doSave(opts));
+    const target = { n: state.problem, lang: state.lang };
+    saveQueue = saveQueue.then(() => doSave(target, opts), () => doSave(target, opts));
     return saveQueue;
   }
 
-  async function doSave({ auto = false } = {}) {
-    const n = state.problem;
-    if (!n || n !== state.problem) return false;
+  async function doSave({ n, lang }, { auto = false } = {}) {
+    if (n !== state.problem || lang !== state.lang) return false;
     if (auto && !isDirty()) return true;
     fixIndentTabs(auto ? "자동 저장" : "저장");
     const code = editor.get();
     if (auto) setAutoSaveStatus("저장 중…", "muted");
     try {
-      await api(`/api/solution/${n}`, { code });
+      await api(`/api/solution/${n}?lang=${lang}`, { code });
     } catch (e) {
       // The server writes atomically, so a failed save leaves the file as it was.
       setAutoSaveStatus(`저장 실패: ${e.message}`, "bad");
       if (!auto) setRunStatus(chip(`저장 실패: ${e.message}`, "bad"));
       return false;
     }
-    if (n !== state.problem) return true;
+    if (n !== state.problem || lang !== state.lang) return true;
     state.savedCode = code;
     state.fileExists = true;
-    if (!isDirty()) localStorage.removeItem(lsDraftKey(n));
+    if (!isDirty()) localStorage.removeItem(lsDraftKey(n, lang));
     updateSaveState();
     setAutoSaveStatus(`${auto ? "자동 저장됨" : "저장됨"} ${new Date().toTimeString().slice(0, 8)}`, "ok");
-    if (!auto) setRunStatus(chip(`${n}.py 저장됨`, "ok"));
+    if (!auto) setRunStatus(chip(`${fileName(n, lang)} 저장됨`, "ok"));
     return true;
   }
 
@@ -482,43 +949,45 @@
     autoSaveTimer = setTimeout(() => save({ auto: true }), AUTOSAVE_DELAY_MS);
   }
 
-  // Before Run/Judge/switching problems: write pending edits to disk now.
+  // Before Run/Judge/switching problems or languages: write pending edits to disk now.
   async function flushAutoSave() {
     if (!autoSaveOn() || !state.problem || !isDirty()) return true;
     return save({ auto: true });
   }
 
-  // ---------------------------------------------------------------- commit & push
-  const gitDialog = $("git-dialog");
+  // ---------------------------------------------------------------- dialog
+  const dialog = $("dialog");
 
-  // In-page dialog (window.confirm can freeze embedded browser panels).
-  function showGitDialog(title, body, confirmLabel) {
-    $("git-title").textContent = title;
-    $("git-body").replaceChildren(...body);
-    $("git-confirm").hidden = !confirmLabel;
-    if (confirmLabel) $("git-confirm").textContent = confirmLabel;
-    $("git-cancel").hidden = false;
-    $("git-cancel").textContent = confirmLabel ? "취소" : "닫기";
-    if (!gitDialog.open) gitDialog.showModal();
+  // In-page dialog (window.confirm can freeze embedded browser panels). Resolves true on confirm.
+  function showDialog(title, body, confirmLabel) {
+    $("dialog-title").textContent = title;
+    $("dialog-body").replaceChildren(...body.filter(Boolean));
+    $("dialog-confirm").hidden = !confirmLabel;
+    if (confirmLabel) $("dialog-confirm").textContent = confirmLabel;
+    $("dialog-cancel").hidden = false;
+    $("dialog-cancel").textContent = confirmLabel ? "취소" : "닫기";
+    if (!dialog.open) dialog.showModal();
     return new Promise((resolve) => {
       const done = (value) => {
-        $("git-confirm").onclick = $("git-cancel").onclick = gitDialog.oncancel = null;
+        $("dialog-confirm").onclick = $("dialog-cancel").onclick = dialog.oncancel = null;
         resolve(value);
       };
-      $("git-confirm").onclick = () => done(true);
-      $("git-cancel").onclick = () => { gitDialog.close(); done(false); };
-      gitDialog.oncancel = () => done(false);
+      $("dialog-confirm").onclick = () => { dialog.close(); done(true); };
+      $("dialog-cancel").onclick = () => { dialog.close(); done(false); };
+      dialog.oncancel = () => done(false);
     });
   }
 
-  function showGitBusy(text) {
-    $("git-title").textContent = "커밋 & 푸시 진행 중…";
-    $("git-body").replaceChildren(el("p", { class: "muted", text }));
-    $("git-confirm").hidden = true;
-    $("git-cancel").hidden = true;
-    gitDialog.oncancel = (e) => e.preventDefault();
+  function showBusyDialog(title, text) {
+    $("dialog-title").textContent = title;
+    $("dialog-body").replaceChildren(el("p", { class: "muted", text }));
+    $("dialog-confirm").hidden = true;
+    $("dialog-cancel").hidden = true;
+    dialog.oncancel = (e) => e.preventDefault();
+    if (!dialog.open) dialog.showModal();
   }
 
+  // ---------------------------------------------------------------- commit & push
   function gitLog(log) {
     if (!log || !log.length) return null;
     const text = log.map((l) => `$ ${l.cmd}${l.code ? `  (exit ${l.code})` : ""}\n${l.output}`.trim()).join("\n\n");
@@ -531,7 +1000,7 @@
     let st;
     try { st = await api("/api/git/status"); } catch (e) { st = { ok: false, error: e.message }; }
     if (!st.ok) {
-      await showGitDialog("커밋 & 푸시를 할 수 없습니다", [el("p", { class: "bad", text: st.error }), gitLog(st.log)]);
+      await showDialog("커밋 & 푸시를 할 수 없습니다", [el("p", { class: "bad", text: st.error }), gitLog(st.log)]);
       return;
     }
     const body = st.files.length
@@ -540,23 +1009,24 @@
     body.push(
       el("p", { text: "+ README.md (문제 목록 갱신, 바뀐 경우)" }),
       el("p", { class: "muted", text: `git pull --ff-only → README 갱신 → git commit → git push origin HEAD:main (현재 브랜치: ${st.branch})` }));
-    if (!(await showGitDialog("커밋 & 푸시", body, "커밋 & 푸시"))) return;
+    if (!(await showDialog("커밋 & 푸시", body, "커밋 & 푸시"))) return;
 
-    showGitBusy("git pull, README 갱신(문제 제목 가져오기), commit, push를 실행하고 있습니다. 처음에는 시간이 조금 걸릴 수 있습니다.");
+    showBusyDialog("커밋 & 푸시 진행 중…",
+      "git pull, README 갱신(문제 제목 가져오기), commit, push를 실행하고 있습니다. 처음에는 시간이 조금 걸릴 수 있습니다.");
     let r;
     try { r = await api("/api/git/publish", { files: st.files }); } catch (e) { r = { ok: false, error: e.message }; }
     if (r.ok && r.nothing) {
-      await showGitDialog("커밋 & 푸시", [el("p", { class: "ok", text: "커밋할 변경 사항이 없습니다. 이미 최신 상태입니다." }), gitLog(r.log)]);
+      await showDialog("커밋 & 푸시", [el("p", { class: "ok", text: "커밋할 변경 사항이 없습니다. 이미 최신 상태입니다." }), gitLog(r.log)]);
     } else if (r.ok) {
       setRunStatus(chip(`푸시 완료 ${r.sha.slice(0, 7)}`, "ok"));
-      await showGitDialog("커밋 & 푸시 완료", [
+      await showDialog("커밋 & 푸시 완료", [
         el("p", { class: "ok", text: `푸시 완료: ${r.sha.slice(0, 7)}${r.message ? ` "${r.message}"` : ""}` }),
         r.files.length ? el("ul", {}, ...r.files.map((f) => el("li", { text: f }))) : null,
         gitLog(r.log),
       ]);
     } else {
       setRunStatus(chip("커밋 & 푸시 실패", "bad"));
-      await showGitDialog("커밋 & 푸시 실패", [
+      await showDialog("커밋 & 푸시 실패", [
         el("p", { class: "bad", text: r.error }),
         el("p", { class: "muted", text: "아무것도 강제로 덮어쓰거나 버리지 않았습니다. 로그를 확인한 뒤 다시 시도하세요." }),
         gitLog(r.log),
@@ -569,23 +1039,25 @@
   }
 
   // ---------------------------------------------------------------- splitter
-  function initSplitter() {
-    const splitter = $("splitter");
-    const saved = localStorage.getItem(LS_PANEL);
-    if (saved) document.documentElement.style.setProperty("--panel-h", saved);
+  // Drag `splitter` to resize: `compute(ev, box)` turns the pointer position (box = the container's
+  // rectangle when the drag started) into the value of the CSS variable `cssVar`, kept under `storeKey`.
+  function makeSplitter(splitter, container, storeKey, cssVar, compute) {
+    const root = document.documentElement;
+    const saved = localStorage.getItem(storeKey);
+    if (saved) root.style.setProperty(cssVar, saved);
     splitter.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
       splitter.setPointerCapture(e.pointerId);
       splitter.classList.add("dragging");
-      const layout = $("layout").getBoundingClientRect();
+      const box = container.getBoundingClientRect();
       const move = (ev) => {
-        const h = Math.min(Math.max(layout.bottom - ev.clientY, 90), layout.height - 120);
-        document.documentElement.style.setProperty("--panel-h", `${h}px`);
+        root.style.setProperty(cssVar, compute(ev, box));
         editor.refresh();
       };
       const up = () => {
         splitter.classList.remove("dragging");
         splitter.removeEventListener("pointermove", move);
-        localStorage.setItem(LS_PANEL, getComputedStyle(document.documentElement).getPropertyValue("--panel-h").trim());
+        localStorage.setItem(storeKey, getComputedStyle(root).getPropertyValue(cssVar).trim());
       };
       splitter.addEventListener("pointermove", move);
       splitter.addEventListener("pointerup", up, { once: true });
@@ -593,7 +1065,7 @@
   }
 
   // ---------------------------------------------------------------- wiring
-  editor.set(STARTER);
+  editor.set(state.savedCode);
   cursorToTemplateBody();
   editor.onChange(() => { updateSaveState(); persistDraft(); scheduleAutoSave(); });
   $("autosave").checked = localStorage.getItem(LS_AUTOSAVE) !== "0";
@@ -603,16 +1075,25 @@
     else { clearTimeout(autoSaveTimer); setAutoSaveStatus("", ""); }
   });
   $("problem-form").addEventListener("submit", (e) => { e.preventDefault(); loadProblem($("problem").value); });
+  $("language").addEventListener("change", onLanguagePicked);
   $("run").addEventListener("click", runCustom);
   $("judge").addEventListener("click", runJudge);
+  $("format").addEventListener("click", formatCode);
   $("save").addEventListener("click", () => save());
+  $("submit").addEventListener("click", submitSolution);
   $("publish").addEventListener("click", publish);
-  $("refresh-samples").addEventListener("click", () => state.problem && loadSamples(state.problem, true));
+  $("refresh-samples").addEventListener("click", () => state.problem && loadProblemInfo(state.problem, true));
   $("stdin").addEventListener("input", persistInput);
   document.querySelectorAll(".tabs button[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   document.addEventListener("keydown", (e) => {
     // Keys typed inside CodeMirror are handled by its extraKeys.
-    if (!(e.ctrlKey || e.metaKey) || (e.target.closest && e.target.closest(".CodeMirror"))) return;
+    if (e.target.closest && e.target.closest(".CodeMirror")) return;
+    if (e.shiftKey && e.altKey && !e.ctrlKey && !e.metaKey && e.code === "KeyF") {
+      e.preventDefault();
+      formatCode();
+      return;
+    }
+    if (!(e.ctrlKey || e.metaKey)) return;
     if (e.key === "s" || e.key === "S") { e.preventDefault(); save(); }
     else if (e.key === "Enter") {
       e.preventDefault();
@@ -621,14 +1102,15 @@
   });
   // No beforeunload prompt: unsaved edits are restored from the localStorage draft,
   // and the prompt can freeze embedded browser panels.
-  initSplitter();
+  makeSplitter($("splitter"), $("work"), LS_PANEL, "--panel-h",
+    (ev, box) => `${Math.min(Math.max(box.bottom - ev.clientY, 90), box.height - 120)}px`);
+  initProblemPane();
+  applyLanguageUi();
   updateSaveState();
 
-  api("/api/config").then((c) => {
-    $("footer").textContent = `Python ${c.python_version} · 시간 제한 ${c.timeout}s · 저장 위치 ${c.root}`;
-    $("footer").title = c.python;
-  }).catch(() => {});
-
-  const last = new URLSearchParams(location.search).get("p") || localStorage.getItem(LS_LAST);
-  if (last) loadProblem(last);
+  loadConfig().then(() => {
+    const last = new URLSearchParams(location.search).get("p") || localStorage.getItem(LS_LAST);
+    if (last) loadProblem(last);
+    else switchLanguage(defaultLang());
+  });
 })();

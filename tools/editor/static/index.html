@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>BOJ Python3 Editor</title>
+  <title>BOJ Editor</title>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/theme/material-darker.min.css">
   <link rel="stylesheet" href="/style.css">
@@ -16,17 +16,20 @@
         <span class="prefix">BOJ</span>
         <input id="problem" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="문제 번호">
         <button type="submit" title="문제 불러오기 (Enter)">불러오기</button>
+        <label class="lang-picker" title="작성하고 제출할 언어. 직접 고르면 새 문제의 기본 언어가 됩니다.">
+          언어 <select id="language"><option value="py">Python 3</option></select>
+        </label>
       </form>
       <div class="actions">
         <button id="run" class="primary" title="입력으로 실행 (Ctrl+Enter)">▶ 실행</button>
         <button id="judge" title="예제 전체 채점 (Ctrl+Shift+Enter)" disabled>✓ 채점</button>
+        <button id="format" title="코드 정렬 (Shift+Alt+F)" disabled>정렬</button>
         <button id="save" title="저장 (Ctrl+S)" disabled>저장</button>
+        <button id="submit" title="코드를 복사하고 백준 제출 페이지를 새 탭으로 열기" disabled>제출 ↗</button>
         <button id="publish" title="저장 후 풀이 파일과 README를 커밋하고 GitHub에 푸시">커밋 &amp; 푸시</button>
       </div>
     </div>
     <div class="row meta">
-      <a id="problem-link" target="_blank" rel="noopener" hidden></a>
-      <span id="problem-limits" class="muted"></span>
       <span id="notice" class="notice" role="status" hidden></span>
       <span id="save-state" class="save-state muted"></span>
       <span id="autosave-status" class="autosave-status" role="status"></span>
@@ -37,51 +40,70 @@
   </header>
 
   <main id="layout">
-    <section id="editor-wrap">
-      <textarea id="code" spellcheck="false"></textarea>
-    </section>
-    <div id="splitter" role="separator" aria-orientation="horizontal" title="드래그하여 크기 조절"></div>
-    <section id="panel">
-      <nav class="tabs" role="tablist">
-        <button role="tab" data-tab="io" class="active">입력 / 출력</button>
-        <button role="tab" data-tab="samples">예제 <span id="sample-count"></span></button>
-        <span id="run-status" class="run-status"></span>
-      </nav>
-
-      <div class="tab-body" data-tab-body="io">
-        <label class="field-label" for="stdin">입력 (stdin)</label>
-        <textarea id="stdin" class="mono" spellcheck="false" placeholder="여기에 입력을 붙여넣으세요"></textarea>
-        <div class="field-label">출력 (stdout)</div>
-        <pre id="stdout" class="mono out"></pre>
-        <div id="stderr-wrap" hidden>
-          <div class="field-label err">에러 (stderr)</div>
-          <pre id="stderr" class="mono out err"></pre>
+    <section id="problem-pane" aria-label="문제">
+      <div class="pane-head">
+        <div class="pane-title">
+          <a id="problem-link" target="_blank" rel="noopener noreferrer"></a>
+          <span id="problem-limits" class="pane-limits"></span>
+          <span id="problem-labels"></span>
         </div>
+        <button id="problem-collapse" class="small" type="button" title="문제 접기">◀</button>
       </div>
-
-      <div class="tab-body" data-tab-body="samples" hidden>
-        <div class="samples-head">
-          <span id="judge-summary" class="muted">문제 번호를 불러오면 예제가 표시됩니다.</span>
-          <button id="refresh-samples" class="small" title="acmicpc.net에서 다시 가져오기" hidden>↻ 새로고침</button>
-        </div>
-        <div id="samples"></div>
+      <div id="problem-body" class="problem-body">
+        <p class="pane-empty">문제 번호를 불러오면 문제가 여기에 표시됩니다.</p>
       </div>
     </section>
+    <div id="problem-splitter" role="separator" aria-orientation="vertical" title="드래그하여 너비 조절"></div>
+    <button id="problem-expand" type="button" title="문제 펼치기" hidden>▶ 문제</button>
+
+    <div id="work">
+      <section id="editor-wrap">
+        <textarea id="code" spellcheck="false"></textarea>
+      </section>
+      <div id="splitter" role="separator" aria-orientation="horizontal" title="드래그하여 크기 조절"></div>
+      <section id="panel">
+        <nav class="tabs" role="tablist">
+          <button role="tab" data-tab="io" class="active">입력 / 출력</button>
+          <button role="tab" data-tab="samples">예제 <span id="sample-count"></span></button>
+          <span id="run-status" class="run-status"></span>
+        </nav>
+
+        <div class="tab-body" data-tab-body="io">
+          <label class="field-label" for="stdin">입력 (stdin)</label>
+          <textarea id="stdin" class="mono" spellcheck="false" placeholder="여기에 입력을 붙여넣으세요"></textarea>
+          <div class="field-label">출력 (stdout)</div>
+          <pre id="stdout" class="mono out"></pre>
+          <div id="stderr-wrap" hidden>
+            <div id="stderr-label" class="field-label err">에러 (stderr)</div>
+            <pre id="stderr" class="mono out err"></pre>
+          </div>
+        </div>
+
+        <div class="tab-body" data-tab-body="samples" hidden>
+          <div class="samples-head">
+            <span id="judge-summary" class="muted">문제 번호를 불러오면 예제가 표시됩니다.</span>
+            <button id="refresh-samples" class="small" title="acmicpc.net에서 다시 가져오기" hidden>↻ 새로고침</button>
+          </div>
+          <div id="samples"></div>
+        </div>
+      </section>
+    </div>
   </main>
 
   <footer class="footer muted" id="footer"></footer>
 
-  <dialog id="git-dialog" class="git-dialog">
-    <h3 id="git-title">커밋 &amp; 푸시</h3>
-    <div id="git-body"></div>
+  <dialog id="dialog" class="dialog">
+    <h3 id="dialog-title"></h3>
+    <div id="dialog-body"></div>
     <div class="dialog-actions">
-      <button id="git-cancel" type="button">취소</button>
-      <button id="git-confirm" type="button" class="primary">커밋 &amp; 푸시</button>
+      <button id="dialog-cancel" type="button">취소</button>
+      <button id="dialog-confirm" type="button" class="primary">확인</button>
     </div>
   </dialog>
 
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/python/python.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/clike/clike.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/matchbrackets.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/edit/closebrackets.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/addon/selection/active-line.min.js"></script>

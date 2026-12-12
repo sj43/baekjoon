@@ -1,4 +1,4 @@
-"""Local Python 3 code editor / runner for Baekjoon practice.
+"""Local code editor / runner for Baekjoon practice (Python 3 and C++17).
 
 Start:  python tools/editor/server.py [--root PATH] [--port 8765]
 Then open http://127.0.0.1:8765/ in a browser.
@@ -7,6 +7,7 @@ Only the Python standard library is used.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -15,17 +16,22 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import gitops
+import languages
+import statement
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = HERE.parent.parent
@@ -34,22 +40,13 @@ STATIC_DIR = HERE / "static"
 
 PROBLEM_RE = re.compile(r"^[1-9][0-9]{0,5}$")
 BOJ_URL = "https://www.acmicpc.net/problem/{}"
+# Bump when the cached problem JSON gains fields; older caches are refetched when needed.
+CACHE_VERSION = 2
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
-STARTER_CODE = (
-    "import sys\n"
-    "\n"
-    "\n"
-    "def main():\n"
-    "    read = sys.stdin.readline\n"
-    "    write = sys.stdout.write\n"
-    "    \n"
-    "\n"
-    "\n"
-    "main()\n"
-)
+STARTER_CODE = languages.LANGUAGES["py"]["starter"]
 SCRIPT_NAME = "solution.py"
 MAX_BODY = 2 * 1024 * 1024
 
@@ -61,6 +58,30 @@ CONFIG = {
     "stdout_limit": 2 * 1024 * 1024,
     "stderr_limit": 256 * 1024,
 }
+
+
+def find_gxx():
+    """Path to g++: PATH first, then where WinLibs is usually installed (an old shell's PATH may predate it)."""
+    found = shutil.which("g++")
+    if found:
+        return found
+    candidates = []
+    drive = os.environ.get("SystemDrive")
+    if drive:
+        # README installs WinLibs here: this GCC cannot link from a folder whose path has spaces.
+        candidates.append(Path(drive + os.sep) / "WinLibs" / "mingw64" / "bin" / "g++.exe")
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        if not base:
+            continue
+        for root in (Path(base) / "WinGet" / "Packages", Path(base) / "Microsoft" / "WinGet" / "Packages"):
+            candidates += sorted(root.glob("BrechtSanders.WinLibs*/mingw64/bin/g++.exe"))
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+CONFIG["gxx"] = find_gxx()
 
 
 # --------------------------------------------------------------------------
@@ -108,12 +129,111 @@ def _reader(stream, limit, sink, on_overflow):
     stream.close()
 
 
-def run_code(code, stdin_text, timeout=None):
-    """Run `code` with the configured Python 3 and return a result dict."""
-    timeout = CONFIG["timeout"] if timeout is None else timeout
+CPP_SOURCE = "Main.cc"
+CPP_EXE = "Main.exe" if os.name == "nt" else "Main"
+# BOJ's C++17 command line (https://www.acmicpc.net/help/language)
+CPP_FLAGS = ["-O2", "-Wall", "-lm", "-static", "-std=gnu++17", "-DONLINE_JUDGE", "-DBOJ"]
+if os.name == "nt":
+    # Windows' default ~2 MB stack crashes deep recursion that passes on BOJ; reserve 256 MB.
+    CPP_FLAGS.append("-Wl,--stack,268435456")
+COMPILE_TIMEOUT = 60
+COMPILE_TRUNCATED = "\n… (컴파일 메시지가 너무 길어 뒷부분을 생략했습니다)"
+
+
+@dataclass
+class Build:
+    """A solution ready to execute: its temp folder, the command line, or why it failed to compile."""
+    workdir: str
+    argv: list
+    compile_error: str | None = None
+
+
+def _process_kwargs():
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
+
+
+def _strip_workdir(text, workdir):
+    """Hide the temp folder so messages read `solution.py` / `Main.cc`."""
+    for base in dict.fromkeys([workdir, str(Path(workdir).resolve())]):
+        for prefix in (base + os.sep, base.replace("\\", "/") + "/", base):
+            text = text.replace(prefix, "")
+    return text
+
+
+def _compile(b, code, gxx):
+    (Path(b.workdir) / CPP_SOURCE).write_text(code, encoding="utf-8", newline="")
+    env = dict(os.environ)
+    # g++ finds as/ld next to itself even when an old shell's PATH predates the install.
+    env["PATH"] = str(Path(gxx).parent) + os.pathsep + env.get("PATH", "")
+    try:
+        proc = subprocess.Popen([gxx, CPP_SOURCE, "-o", CPP_EXE, *CPP_FLAGS], cwd=b.workdir,
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                env=env, **_process_kwargs())
+    except OSError as e:
+        return f"g++를 실행할 수 없습니다: {e}"
+    try:
+        out, _ = proc.communicate(timeout=COMPILE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        _kill_tree(proc)
+        proc.communicate()
+        return "컴파일 시간 초과"
+    if proc.returncode == 0:
+        return None
+    text = _strip_workdir(out.decode("utf-8", errors="replace").replace("\r\n", "\n"), b.workdir).strip()
+    if len(text) > CONFIG["stderr_limit"]:
+        text = text[:CONFIG["stderr_limit"]] + COMPILE_TRUNCATED
+    return text or f"g++ 실패 (exit {proc.returncode})"
+
+
+def build(code, lang):
+    """Write `code` to a temp folder and compile it if needed. Always pair with cleanup()."""
+    lang = languages.get(lang)
     workdir = tempfile.mkdtemp(prefix="boj-run-")
-    script = Path(workdir) / SCRIPT_NAME
-    script.write_text(code, encoding="utf-8", newline="")
+    if lang == "py":
+        (Path(workdir) / SCRIPT_NAME).write_text(code, encoding="utf-8", newline="")
+        return Build(workdir, [CONFIG["python"], "-X", "utf8", SCRIPT_NAME])
+    b = Build(workdir, [str(Path(workdir) / CPP_EXE)])
+    gxx = CONFIG.get("gxx")
+    if not gxx:
+        b.compile_error = "g++가 없어 C++을 컴파일할 수 없습니다. 설치 방법은 tools/editor/README.md를 보세요."
+    else:
+        b.compile_error = _compile(b, code, gxx)
+    return b
+
+
+def cleanup(b):
+    for _ in range(5):
+        shutil.rmtree(b.workdir, ignore_errors=True)
+        if not os.path.exists(b.workdir):
+            return
+        time.sleep(0.1)  # a just-killed Main.exe can stay locked for a moment on Windows
+
+
+def _compile_failure(b, timeout):
+    return {"stdout": "", "stderr": b.compile_error, "exit_code": None, "elapsed_ms": 0, "timed_out": False,
+            "output_exceeded": False, "timeout_sec": CONFIG["timeout"] if timeout is None else timeout,
+            "compile_error": b.compile_error}
+
+
+def run_code(code, stdin_text, timeout=None, lang="py"):
+    """Build and run `code` once and return a result dict."""
+    b = build(code, lang)
+    try:
+        if b.compile_error is not None:
+            return _compile_failure(b, timeout)
+        result = execute(b, stdin_text, timeout)
+        result["compile_error"] = None
+        return result
+    finally:
+        cleanup(b)
+
+
+def execute(b, stdin_text, timeout=None):
+    """Run a built solution with a time limit, output limits and a process-tree kill."""
+    timeout = CONFIG["timeout"] if timeout is None else timeout
+    workdir = b.workdir
     if stdin_text and not stdin_text.endswith("\n"):
         stdin_text += "\n"
 
@@ -123,68 +243,57 @@ def run_code(code, stdin_text, timeout=None):
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONSTARTUP", None)
 
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        kwargs["start_new_session"] = True
-
     out, err = _Sink(), _Sink()
     timed_out = False
     start = time.perf_counter()
-    try:
-        proc = subprocess.Popen(
-            [CONFIG["python"], "-X", "utf8", SCRIPT_NAME],
-            cwd=workdir,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            **kwargs,
-        )
+    proc = subprocess.Popen(
+        b.argv,
+        cwd=workdir,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        **_process_kwargs(),
+    )
 
-        def kill():
-            _kill_tree(proc)
+    def kill():
+        _kill_tree(proc)
 
-        readers = [
-            threading.Thread(target=_reader, args=(proc.stdout, CONFIG["stdout_limit"], out, kill), daemon=True),
-            threading.Thread(target=_reader, args=(proc.stderr, CONFIG["stderr_limit"], err, kill), daemon=True),
-        ]
-        for t in readers:
-            t.start()
+    readers = [
+        threading.Thread(target=_reader, args=(proc.stdout, CONFIG["stdout_limit"], out, kill), daemon=True),
+        threading.Thread(target=_reader, args=(proc.stderr, CONFIG["stderr_limit"], err, kill), daemon=True),
+    ]
+    for t in readers:
+        t.start()
 
-        def feed():
+    def feed():
+        try:
+            proc.stdin.write((stdin_text or "").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
             try:
-                proc.stdin.write((stdin_text or "").encode("utf-8"))
+                proc.stdin.close()
             except OSError:
                 pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
 
-        threading.Thread(target=feed, daemon=True).start()
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
-            proc.wait()
-        elapsed = time.perf_counter() - start
-        for t in readers:
-            t.join(timeout=2)
-        exit_code = proc.returncode
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
+    threading.Thread(target=feed, daemon=True).start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_tree(proc)
+        proc.wait()
+    elapsed = time.perf_counter() - start
+    for t in readers:
+        t.join(timeout=2)
+    exit_code = proc.returncode
 
     def decode(sink):
         return b"".join(sink).decode("utf-8", errors="replace").replace("\r\n", "\n")
 
-    stderr = decode(err)
     # Show tracebacks as `File "solution.py"` instead of the temp path.
-    for prefix in {workdir + os.sep, str(Path(workdir).resolve()) + os.sep}:
-        stderr = stderr.replace(prefix, "")
+    stderr = _strip_workdir(decode(err), workdir)
 
     return {
         "stdout": decode(out),
@@ -214,6 +323,8 @@ def outputs_match(actual, expected):
 
 
 def verdict_for(result, expected):
+    if result.get("compile_error"):
+        return "CE", "컴파일 에러"
     if result["timed_out"]:
         return "TLE", "시간 초과"
     if result["output_exceeded"]:
@@ -225,14 +336,23 @@ def verdict_for(result, expected):
     return "WA", "틀렸습니다"
 
 
-def judge(code, samples):
-    results = []
-    for i, sample in enumerate(samples, 1):
-        result = run_code(code, sample.get("input", ""))
-        status, label = verdict_for(result, sample.get("output", ""))
-        result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
-        results.append(result)
-    return results
+def judge(code, samples, lang="py"):
+    """Build once, then run every sample with the same program (only run time is measured)."""
+    b = build(code, lang)
+    try:
+        results = []
+        for i, sample in enumerate(samples, 1):
+            if b.compile_error is not None:
+                result = _compile_failure(b, None)
+            else:
+                result = execute(b, sample.get("input", ""))
+                result["compile_error"] = None
+            status, label = verdict_for(result, sample.get("output", ""))
+            result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
+            results.append(result)
+        return results
+    finally:
+        cleanup(b)
 
 
 # --------------------------------------------------------------------------
@@ -296,11 +416,17 @@ def parse_problem_html(page):
         })
         i += 1
     cells = parser.info_cells
+    body = statement.extract(page)
+    for index, explain in body["explains"].items():
+        if index <= len(samples):
+            samples[index - 1]["explain"] = explain
     return {
         "title": " ".join(texts.get("problem_title", "").split()),
         "time_limit": cells[0] if len(cells) > 0 else "",
         "memory_limit": cells[1] if len(cells) > 1 else "",
         "samples": samples,
+        "labels": body["labels"],
+        "sections": body["sections"],
     }
 
 
@@ -315,30 +441,47 @@ def _fetch_html(url):
         return resp.read().decode(charset, errors="replace")
 
 
-def get_problem(number, refresh=False, fetch=None):
+def get_problem(number, refresh=False, fetch=None, need_statement=True):
+    """Problem info from the cache or acmicpc.net.
+
+    `need_statement=False` accepts caches written before statements were stored (enough
+    for titles), so README generation never refetches every solved problem. `refresh=True`
+    always refetches, but still falls back to the cache when the new page is unusable.
+    """
     fetch = fetch or _fetch_html
     url = BOJ_URL.format(number)
     cache_file = Path(CONFIG["cache_dir"]) / f"problem-{number}.json"
-    if not refresh and cache_file.is_file():
+    stale = None
+    if cache_file.is_file():
         try:
             data = json.loads(cache_file.read_text(encoding="utf-8"))
             data["cached"] = True
-            return data
-        except (OSError, ValueError):
+            if not refresh and (not need_statement or data.get("version", 1) >= CACHE_VERSION):
+                return data
+            stale = data
+        except (OSError, ValueError, TypeError, AttributeError):
             pass
     base = {"number": number, "url": url, "title": "", "samples": []}
     try:
         info = parse_problem_html(fetch(url))
     except urllib.error.HTTPError as e:
+        if stale:
+            return stale
         msg = "문제를 찾을 수 없습니다." if e.code == 404 else f"acmicpc.net 응답 오류 (HTTP {e.code})"
         return {**base, "error": msg}
     except (urllib.error.URLError, OSError, ValueError) as e:
+        if stale:
+            return stale
         return {**base, "error": f"예제를 가져오지 못했습니다: {getattr(e, 'reason', e)}"}
 
-    info.update({"number": number, "url": url})
+    info.update({"number": number, "url": url, "version": CACHE_VERSION})
     if not info["title"] and not info["samples"]:
+        if stale:
+            return stale
         info["error"] = "페이지에서 문제 정보를 찾지 못했습니다."
         return info
+    if stale and stale.get("samples") and not info["samples"]:
+        return stale  # never trade samples already on disk for a page that lost them
     try:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         cache_file.write_text(json.dumps(info, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -350,7 +493,7 @@ def get_problem(number, refresh=False, fetch=None):
 
 def title_for(number):
     """Problem title for README generation ('' when unavailable)."""
-    info = get_problem(number)
+    info = get_problem(number, need_statement=False)
     if not info.get("cached"):
         time.sleep(0.3)  # be gentle with acmicpc.net when filling the cache
     return info.get("title", "")
@@ -360,16 +503,20 @@ def title_for(number):
 # Solution files
 # --------------------------------------------------------------------------
 
-def solution_path(number):
+def solution_path(number, lang="py"):
     if not PROBLEM_RE.match(number):
         raise ValueError("invalid problem number")
-    return Path(CONFIG["root"]) / f"{number}.py"
+    lang = languages.get(lang)
+    return Path(CONFIG["root"]) / f"{number}{languages.LANGUAGES[lang]['ext']}"
 
 
-def load_solution(number):
-    path = solution_path(number)
+def load_solution(number, lang="py"):
+    lang = languages.get(lang)
+    path = solution_path(number, lang)
+    others = [key for key in languages.LANGUAGES if key != lang and solution_path(number, key).is_file()]
+    result = {"number": number, "lang": lang, "others": others, "path": str(path)}
     if not path.is_file():
-        return {"number": number, "exists": False, "code": STARTER_CODE, "path": str(path)}
+        return {**result, "exists": False, "code": languages.LANGUAGES[lang]["starter"]}
     raw = path.read_bytes()
     for enc in ("utf-8-sig", "cp949"):
         try:
@@ -379,11 +526,11 @@ def load_solution(number):
             continue
     else:
         code = raw.decode("utf-8", errors="replace")
-    return {"number": number, "exists": True, "code": code.replace("\r\n", "\n"), "path": str(path)}
+    return {**result, "exists": True, "code": code.replace("\r\n", "\n")}
 
 
-def save_solution(number, code):
-    path = solution_path(number)
+def save_solution(number, code, lang="py"):
+    path = solution_path(number, lang)
     tmp = path.with_name(f".{path.name}.tmp")
     # Write to a temp file, then swap it in: a failed save never leaves a partial file.
     try:
@@ -392,7 +539,77 @@ def save_solution(number, code):
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
-    return {"number": number, "saved": True, "path": str(path)}
+    return {"number": number, "lang": languages.get(lang), "saved": True, "path": str(path)}
+
+
+def language_list():
+    """Each language's table entry plus whether it can run and be formatted on this machine."""
+    out = []
+    for key, spec in languages.LANGUAGES.items():
+        run_ok = key == "py" or bool(CONFIG.get("gxx"))
+        fmt_ok = find_formatter(key) is not None
+        out.append({"key": key, **spec, "run": run_ok, "run_reason": "" if run_ok else "g++ 없음",
+                    "format": fmt_ok, "format_reason": "" if fmt_ok else _formatter_missing(key)})
+    return out
+
+
+# --------------------------------------------------------------------------
+# Formatting
+# --------------------------------------------------------------------------
+
+FORMATTER_NAMES = {"py": "ruff", "cpp": "clang-format"}
+FORMATTER_INSTALL = "pip install ruff clang-format"
+FORMAT_TIMEOUT = 20
+
+
+def _formatter_missing(lang):
+    return f"{FORMATTER_NAMES[lang]} 없음: {FORMATTER_INSTALL}"
+
+
+def _find_clang_format():
+    found = shutil.which("clang-format")
+    if found:
+        return found
+    exe = "clang-format.exe" if os.name == "nt" else "clang-format"
+    scheme = f"{os.name}_user" if os.name == "nt" else "posix_user"
+    for scripts in (sysconfig.get_path("scripts"), sysconfig.get_path("scripts", scheme)):
+        if scripts and (Path(scripts) / exe).is_file():
+            return str(Path(scripts) / exe)
+    return None
+
+
+def find_formatter(lang):
+    """Command line that formats stdin to stdout for `lang`, or None when the tool is missing."""
+    if lang == "py":
+        if importlib.util.find_spec("ruff") is None:
+            return None
+        return [sys.executable, "-m", "ruff", "format", "--stdin-filename", SCRIPT_NAME, "-"]
+    if lang == "cpp":
+        path = _find_clang_format()
+        return [path, f"--assume-filename={CPP_SOURCE}", "--style=Google"] if path else None
+    return None
+
+
+def format_code(code, lang):
+    """{"code": formatted} or {"error": message}; the caller's code is never partially changed."""
+    lang = languages.get(lang)
+    argv = find_formatter(lang)
+    if not argv:
+        return {"error": _formatter_missing(lang)}
+    try:
+        # A private working folder: `python -m` puts the cwd first on sys.path, and the shared
+        # temp folder could hold a planted ruff.py.
+        with tempfile.TemporaryDirectory(prefix="boj-fmt-", ignore_cleanup_errors=True) as workdir:
+            r = subprocess.run(argv, input=code.encode("utf-8"), capture_output=True, timeout=FORMAT_TIMEOUT,
+                               cwd=workdir)
+    except subprocess.TimeoutExpired:
+        return {"error": "정렬 시간 초과"}
+    except OSError as e:
+        return {"error": f"{FORMATTER_NAMES[lang]}를 실행할 수 없습니다: {e}"}
+    if r.returncode != 0:
+        message = r.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n").strip()
+        return {"error": message or f"{FORMATTER_NAMES[lang]} 실패 (exit {r.returncode})"}
+    return {"code": r.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")}
 
 
 # --------------------------------------------------------------------------
@@ -401,8 +618,14 @@ def save_solution(number, code):
 
 STATIC_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+# The page shows statement HTML from acmicpc.net: only our own and the CDNs' scripts may run.
+PAGE_CSP = "script-src 'self' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; object-src 'none'; base-uri 'none'"
 LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
 PUBLISH_LOCK = threading.Lock()
+
+
+def _query_lang(query):
+    return parse_qs(query).get("lang", [None])[0]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -411,12 +634,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(), fmt % args))
 
-    def _send(self, status, body, content_type):
+    def _send(self, status, body, content_type, headers=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -463,13 +688,14 @@ class Handler(BaseHTTPRequestHandler):
                 "python": CONFIG["python"],
                 "python_version": CONFIG.get("python_version", platform.python_version()),
                 "timeout": CONFIG["timeout"],
+                "languages": language_list(),
             })
         if path == "/api/git/status":
             return self._json(gitops.status(CONFIG["root"]))
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
             try:
-                return self._json(load_solution(m.group(1)))
+                return self._json(load_solution(m.group(1), _query_lang(query)))
             except ValueError as e:
                 return self._error(HTTPStatus.BAD_REQUEST, str(e))
         m = re.match(r"^/api/problem/(\d+)$", path)
@@ -484,7 +710,9 @@ class Handler(BaseHTTPRequestHandler):
         target = (STATIC_DIR / path.lstrip("/")).resolve()
         if STATIC_DIR.resolve() not in target.parents or not target.is_file():
             return self._error(HTTPStatus.NOT_FOUND, "not found")
-        self._send(HTTPStatus.OK, target.read_bytes(), STATIC_TYPES.get(target.suffix, "application/octet-stream"))
+        headers = {"Content-Security-Policy": PAGE_CSP} if target.suffix == ".html" else None
+        self._send(HTTPStatus.OK, target.read_bytes(), STATIC_TYPES.get(target.suffix, "application/octet-stream"),
+                   headers)
 
     def do_POST(self):
         if not self._host_ok() or not self._api_post_ok():
@@ -509,28 +737,42 @@ class Handler(BaseHTTPRequestHandler):
         code = data.get("code")
         if not isinstance(code, str):
             return self._error(HTTPStatus.BAD_REQUEST, "missing code")
+        lang = data.get("lang")
+        if lang is not None and not isinstance(lang, str):
+            return self._error(HTTPStatus.BAD_REQUEST, "lang must be a string")
+        try:
+            lang = languages.get(lang)
+        except ValueError as e:
+            return self._error(HTTPStatus.BAD_REQUEST, str(e))
 
         if path == "/api/run":
             stdin_text = data.get("input") or ""
             if not isinstance(stdin_text, str):
                 return self._error(HTTPStatus.BAD_REQUEST, "input must be a string")
-            return self._json(run_code(code, stdin_text))
+            return self._json(run_code(code, stdin_text, lang=lang))
+
+        if path == "/api/format":
+            result = format_code(code, lang)
+            if "error" not in result:
+                return self._json(result)
+            missing = find_formatter(lang) is None
+            return self._json(result, HTTPStatus.BAD_REQUEST if missing else HTTPStatus.UNPROCESSABLE_ENTITY)
 
         if path == "/api/judge":
             number = str(data.get("problem", ""))
             if not PROBLEM_RE.match(number):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
-            problem = get_problem(number)
+            problem = get_problem(number, need_statement=False)
             if not problem.get("samples"):
                 return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
-            results = judge(code, problem["samples"])
+            results = judge(code, problem["samples"], lang=lang)
             return self._json({"problem": number, "results": results,
                                "passed": sum(r["status"] == "AC" for r in results), "total": len(results)})
 
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
             try:
-                return self._json(save_solution(m.group(1), code))
+                return self._json(save_solution(m.group(1), code, _query_lang(self.path.partition("?")[2])))
             except ValueError as e:
                 return self._error(HTTPStatus.BAD_REQUEST, str(e))
             except OSError as e:
@@ -549,12 +791,14 @@ def _detect_python_version(python):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Local Python 3 editor/runner for Baekjoon practice")
+    ap = argparse.ArgumentParser(description="Local editor/runner for Baekjoon practice (Python 3, C++17)")
     ap.add_argument("--root", default=str(DEFAULT_ROOT),
-                    help="folder where <problem>.py solutions are loaded/saved (default: repo root)")
+                    help="folder where <problem>.py / <problem>.cpp solutions are loaded/saved (default: repo root)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--python", default=sys.executable, help="Python 3 interpreter used to run code")
+    ap.add_argument("--gxx", default=None,
+                    help="g++ used to compile C++ (default: PATH, then C:\\WinLibs\\mingw64\\bin, then winget's WinLibs)")
     ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
     args = ap.parse_args(argv)
@@ -562,10 +806,16 @@ def main(argv=None):
     root = Path(args.root).resolve()
     if not root.is_dir():
         ap.error(f"--root does not exist: {root}")
+    gxx = CONFIG["gxx"]
+    if args.gxx:
+        gxx = shutil.which(args.gxx)
+        if not gxx:
+            ap.error(f"--gxx not found: {args.gxx}")
     CONFIG.update({
         "root": root,
         "cache_dir": Path(args.cache_dir).resolve(),
         "python": args.python,
+        "gxx": gxx,
         "timeout": args.timeout,
         "python_version": _detect_python_version(args.python),
     })
@@ -575,6 +825,7 @@ def main(argv=None):
     print(f"BOJ editor: http://{args.host}:{args.port}/", flush=True)
     print(f"  solutions: {root}", flush=True)
     print(f"  python:    {args.python} ({CONFIG['python_version']})", flush=True)
+    print(f"  g++:       {gxx or '없음 (C++ 실행 꺼짐)'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

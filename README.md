@@ -6,15 +6,16 @@
 
 ## 에디터 실행
 
-Python 3 코드 에디터·실행기([tools/editor](tools/editor/README.md))로 문제를 풉니다.
+Python 3와 C++17로 풀고 제출할 수 있는 에디터([tools/editor](tools/editor/README.md))로 문제를 풉니다.
 
 ```powershell
 python tools\editor\server.py --port 8765
 ```
 
-브라우저에서 <http://127.0.0.1:8765/>를 엽니다. 풀이는 기본적으로 저장소 루트에 `<문제 번호>.py`로 저장됩니다.
+브라우저에서 <http://127.0.0.1:8765/>를 엽니다. 풀이는 선택한 언어에 따라 저장소 루트에 `<문제 번호>.py` 또는 `<문제 번호>.cpp`로 저장됩니다.
 
-- 문제 번호를 불러오면 acmicpc.net의 예제 입출력을 가져오고, **✓ 채점**으로 예제를 한 번에 채점합니다.
+- 문제 번호를 불러오면 왼쪽에 문제 본문과 예제가 보이고, **✓ 채점**으로 예제를 한 번에 채점합니다.
+- **정렬**은 코드를 정렬하고(ruff, clang-format), **제출 ↗**은 코드를 복사한 뒤 백준 제출 페이지를 엽니다.
 - **커밋 & 푸시** 버튼은 현재 코드를 저장하고 `git pull --ff-only` → 아래 문제 목록 갱신 →
   커밋하지 않은 풀이 파일과 README.md만 커밋 → `git push origin HEAD:main`을 실행합니다.
 
