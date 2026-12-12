@@ -1,10 +1,12 @@
-# BOJ Python3 Editor
+# BOJ Editor
 
-A local web page for solving [Baekjoon Online Judge](https://www.acmicpc.net/) problems in Python 3:
-a code editor, a stdin box, a Run button, and a sample judge.
+A local web page for solving [Baekjoon Online Judge](https://www.acmicpc.net/) problems in Python 3 or C++17:
+the full problem statement next to a code editor, a stdin box, Run, a sample judge, a formatter, and a
+button that hands your code to the BOJ submit page.
 
-It uses only the Python standard library. The CodeMirror editor loads from a CDN, and the page
-falls back to a plain textarea when it is offline.
+The server uses only the Python standard library. `g++`, `ruff`, and `clang-format` are called as external
+programs; when one is missing, only the feature that needs it is turned off. CodeMirror and MathJax load
+from a CDN. Without the CDN the editor falls back to a plain textarea and math shows as TeX source.
 
 ## Start
 
@@ -18,33 +20,93 @@ Open <http://127.0.0.1:8765/>. You can open a problem directly with `http://127.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--root` | repo root | Folder where `<problem>.py` is opened and saved |
+| `--root` | repo root | Folder where `<problem>.py` / `<problem>.cpp` are opened and saved |
 | `--port` | `8765` | Port, bound to `127.0.0.1` only |
 | `--python` | the interpreter running the server | Python 3 used to run your code |
+| `--gxx` | `g++` on `PATH`, then `C:\WinLibs\mingw64\bin`, then winget's WinLibs folders | `g++` used to compile C++ |
 | `--timeout` | `10` | Seconds before a run is killed (시간 초과) |
-| `--cache-dir` | `tools/editor/.cache` | Cache for fetched problem samples |
+| `--cache-dir` | `tools/editor/.cache` | Cache for fetched problems |
+
+## Prerequisites (C++ and formatting)
+
+Python 3 solutions need nothing extra. For C++ and the **정렬** button, install these once.
+
+**GCC (C++17)** – WinLibs (MinGW-w64 GCC, UCRT) from winget, in a folder whose path has no spaces:
+
+```powershell
+winget install --id BrechtSanders.WinLibs.POSIX.UCRT -e --scope machine --location C:\WinLibs
+```
+
+- This adds `C:\WinLibs\mingw64\bin` to the machine `PATH`. Open a new terminal, then check with `g++ --version`.
+  The server also looks in `C:\WinLibs\mingw64\bin` itself, so a server started from an older terminal still finds it.
+- Do not use winget's default machine location (`C:\Program Files\WinGet\Packages\...`). This GCC cannot link from a
+  path with spaces: every compile fails with `ld.exe: cannot find C:/Program`.
+- `--scope machine` needs an administrator terminal. From a normal terminal, drop `--scope machine` and the
+  `--location` path is used the same way.
+
+**Formatters** – install into the Python that runs the server:
+
+```powershell
+python -m pip install ruff clang-format
+```
+
+`ruff` runs as `python -m ruff`. `clang-format.exe` goes to that Python's `Scripts` folder (for example
+`C:\Python313\Scripts`); the server looks there and in the user `Scripts` folder even when it is not on `PATH`.
+
+The footer shows whether `g++` was found. When a tool is missing, its buttons are disabled and their tooltip says why.
 
 ## Use
 
-- Enter a problem number and press **불러오기**. It opens `<root>/<n>.py` if the file exists. Otherwise it
-  starts from a template with a `main()` function that defines `read = sys.stdin.readline` and
-  `write = sys.stdout.write`, with the cursor inside `main()`. It also fetches the problem title, limits, and sample I/O from acmicpc.net.
-- **▶ 실행** (`Ctrl+Enter`) runs the code with the text in the **입력** box as stdin. The page shows
-  stdout, stderr or traceback, the exit code, and elapsed time.
-- **✓ 채점** (`Ctrl+Shift+Enter`) runs every sample and compares output the way BOJ does, ignoring
-  trailing spaces and trailing blank lines. Each sample shows 맞았습니다!!, 틀렸습니다, 런타임 에러,
-  시간 초과, or 출력 초과. Failed samples show the actual output with the differing lines highlighted.
-- **저장** (`Ctrl+S`) writes `<root>/<n>.py`. The page warns before you switch problems or close
-  the tab with unsaved changes.
-- Tab inserts 4 spaces, and `Ctrl+/` toggles comments. Drag the bar above the tabs to resize the panel.
-- Literal tab characters show as a highlighted `→`. Tabs in indentation are converted to 4 spaces when you
-  paste or open a file, and again before Run/Judge/Save, so mixed tabs and spaces never cause a `TabError`.
-  Tabs after the indentation, such as tabs inside strings, are left unchanged.
-- Unsaved edits are kept as a draft in the browser, so reloading the page doesn't lose them.
-- **자동 저장** (on by default; the checkbox setting is remembered) writes `<root>/<n>.py` 2 seconds after
-  you stop typing, and also before Run, Judge, and switching problems. It uses the same save as `Ctrl+S`,
-  including the tab-to-spaces conversion. The status next to the checkbox shows 저장 중…, 자동 저장됨 with
-  the time, or the error. A failed save leaves the file unchanged. Nothing is saved until a problem number is loaded.
+- Enter a problem number and press **불러오기**. The left pane shows the problem from acmicpc.net: title,
+  time and memory limits, labels such as 스페셜 저지, every statement section (문제, 입력, 출력, 제한, 힌트,
+  and others such as 인터랙션 or 서브태스크), and the samples with their explanations. Math is typeset with MathJax.
+  Each sample has **입력에 넣기** (puts it in the stdin box) and **복사**. Collapse the pane with **◀**, reopen it
+  with **▶ 문제**, and drag its edge to resize it. Width and collapsed state are remembered.
+- The fetched HTML is cleaned on the server with an allow-list before it reaches the page: no scripts,
+  event handlers, styles, or non-http(s) links. Images load without a referrer.
+- **언어** chooses Python 3 or C++17 for writing and submitting.
+  - Picking a language on the toolbar also makes it your default for new problems.
+  - Opening a problem picks the language automatically and never changes the default: the language of its
+    only solution file; if it has both `.py` and `.cpp`, the language you last picked for that problem (else
+    the default); if it has none, the default (Python 3 at first).
+  - Switching language saves first (when 자동 저장 is on). Unsaved edits are kept as a per-language draft, then
+    the other language's file or template opens.
+- New files start from a template with the cursor on the empty line: Python gets a `main()` with
+  `read = sys.stdin.readline` and `write = sys.stdout.write`; C++ gets `#include <bits/stdc++.h>`,
+  `using namespace std;`, and fast I/O. Tab inserts 4 spaces in Python and 2 in C++, and `Ctrl+/` toggles comments.
+- **▶ 실행** (`Ctrl+Enter`) runs the code with the **입력** box as stdin. The page shows stdout, stderr or
+  traceback, the exit code, and elapsed time. C++ is compiled first with BOJ's flags,
+  `g++ Main.cc -o Main.exe -O2 -Wall -lm -static -std=gnu++17 -DONLINE_JUDGE -DBOJ`, plus
+  `-Wl,--stack,268435456` locally. Windows' default ~2 MB stack would otherwise crash deep recursion that passes
+  on BOJ. Compiling has a 60-second limit, and compiler errors show as 컴파일 에러.
+- **✓ 채점** (`Ctrl+Shift+Enter`) runs every sample and compares output the way BOJ does, ignoring trailing
+  spaces and trailing blank lines. C++ is compiled once and only run time is measured. Each sample shows
+  맞았습니다!!, 틀렸습니다, 런타임 에러, 시간 초과, 출력 초과, or 컴파일 에러. Failed samples show the actual
+  output with the differing lines highlighted. For 스페셜 저지 problems, a different output can still be accepted.
+- **정렬** (`Shift+Alt+F`) formats the code: Python with `ruff format` (line length 88), C++ with
+  `clang-format --style=Google`. The result replaces the code as one edit, so one `Ctrl+Z` undoes it. On a syntax
+  error or a missing tool, the code is left untouched and the error is shown. clang-format formats broken C++ as
+  best it can instead of reporting an error.
+- **제출 ↗** saves the code, copies it to the clipboard, and opens `https://www.acmicpc.net/submit/<n>` in a new
+  tab. If the current code has not passed every sample (not judged, failed, or changed since the last judge), it
+  asks first. On the BOJ page, log in if needed, pick the same language (Python 3 or C++17), paste with `Ctrl+V`,
+  and submit. The submit page is protected by Cloudflare Turnstile, so the final submit is always yours. The
+  editor never stores your BOJ password or cookies.
+  - In a regular browser (Edge, Chrome) the submit page opens in a new tab.
+  - The GitHub Copilot app's browser panel blocks new tabs, so nothing would open. The editor detects this and
+    shows the URL instead, with **이 창에서 열기** to open it in the same panel. The code is already saved, so go
+    back to return. The panel has its own cookies, so you log in to BOJ there once. The clipboard may also be
+    unavailable in the panel; the message tells you when to copy with `Ctrl+A`, `Ctrl+C` yourself.
+- **저장** (`Ctrl+S`) writes `<root>/<n>.py` or `<root>/<n>.cpp`.
+- Python only: literal tab characters show as a highlighted `→`, and tabs in indentation become 4 spaces when you
+  paste or open a file and again before Run/Judge/Save, so mixed tabs and spaces never cause a `TabError`. C++
+  files are left as they are.
+- Unsaved edits are kept as a per-language draft in the browser. Reloading the page, switching language, or
+  switching problems never loses them; they come back when you reopen that problem and language.
+- **자동 저장** (on by default; the checkbox setting is remembered) saves 2 seconds after you stop typing, and also
+  before Run, Judge, and switching problems or languages. It uses the same save as `Ctrl+S`. The status next to the
+  checkbox shows 저장 중…, 자동 저장됨 with the time, or the error. A failed save leaves the file unchanged.
+  Nothing is saved until a problem number is loaded.
 - **커밋 & 푸시** saves the current code and lists the files it will commit, then asks you to confirm.
   It then runs `git pull --ff-only origin main` and regenerates the problem table in the root `README.md`
   with `readme.py`. It commits only the uncommitted root-level `<n>.py` / `<n>.cpp` files you confirmed
@@ -60,3 +122,6 @@ The server only accepts requests from local pages.
 ```powershell
 python -m unittest discover -s tools\editor -p "test_*.py"
 ```
+
+The C++ tests (`CppTests`) are skipped when `g++` is not found, and the formatter tests are skipped when `ruff` or
+`clang-format` is missing. Everything else runs with the standard library only.
