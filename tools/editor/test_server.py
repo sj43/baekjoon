@@ -93,6 +93,25 @@ class RunTests(unittest.TestCase):
         self.assertEqual(r["compile_error"], "컴파일 시간 초과")
         self.assertLess(time.monotonic() - start, 10)
 
+    def test_pypy_without_pypy_is_reported(self):
+        with mock.patch.dict(server.CONFIG, {"pypy": None}):
+            r = server.run_code(ECHO, "x\n", lang="pypy")
+            res = server.judge(ECHO, [{"input": "x\n", "output": "x\n"}], lang="pypy")
+        self.assertIn("PyPy", r["compile_error"])
+        self.assertIsNone(r["exit_code"])
+        self.assertEqual(res[0]["status"], "CE")
+
+
+@unittest.skipUnless(server.CONFIG["pypy"], "PyPy not installed")
+class PyPyTests(unittest.TestCase):
+    def test_echo_unicode_and_verdicts(self):
+        r = server.run_code(ECHO + "print('한글')\n", "1 2\n", lang="pypy")
+        self.assertEqual((r["exit_code"], r["stdout"], r["compile_error"]), (0, "1 2\n한글\n", None))
+        samples = [{"input": "a\n", "output": "a\n"}, {"input": "a\n", "output": "b\n"}]
+        self.assertEqual([x["status"] for x in server.judge(ECHO, samples, lang="pypy")], ["AC", "WA"])
+        probe = server.run_code("import sys\nprint(sys.implementation.name)\n", "", lang="pypy")
+        self.assertEqual(probe["stdout"], "pypy\n")
+
 
 class JudgeTests(unittest.TestCase):
     def test_boj_style_comparison(self):
@@ -374,6 +393,16 @@ class HttpTests(unittest.TestCase):
         for name in ("2222.cpp", "2222.py"):
             (Path(self.root) / name).unlink()
 
+    def test_pypy_shares_py_file(self):
+        status, data = self.request("/api/solution/2223?lang=pypy", {"code": "print(2)\n"})
+        self.assertEqual((status, data["lang"]), (200, "pypy"))
+        self.assertTrue((Path(self.root) / "2223.py").is_file())
+        self.assertEqual(self.request("/api/solution/2223?lang=py")[1]["code"], "print(2)\n")
+        self.assertEqual(self.request("/api/solution/2223?lang=pypy")[1]["exists"], True)
+        self.assertEqual(self.request("/api/solution/2223?lang=cpp")[1]["others"], ["py"])
+        self.assertEqual(self.request("/api/solution/2223?lang=pypy")[1]["others"], [])
+        (Path(self.root) / "2223.py").unlink()
+
     def test_unknown_language_rejected(self):
         before = sorted(p.name for p in Path(self.root).iterdir())
         self.assertEqual(self.request("/api/solution/2222?lang=java")[0], 400)
@@ -388,6 +417,12 @@ class HttpTests(unittest.TestCase):
                 self.assertEqual((langs["py"]["ext"], langs["cpp"]["ext"]), (".py", ".cpp"))
                 self.assertEqual((langs["py"]["run"], langs["py"]["run_reason"]), (True, ""))
                 self.assertEqual((langs["cpp"]["run"], langs["cpp"]["run_reason"]), (run, reason))
+        for pypy, run, reason in (("pypy3", True, ""), (None, False, "PyPy 없음")):
+            with self.subTest(pypy=pypy), mock.patch.dict(server.CONFIG, {"pypy": pypy}):
+                langs = {l["key"]: l for l in self.request("/api/config")[1]["languages"]}
+                self.assertEqual((langs["pypy"]["name"], langs["pypy"]["boj_id"], langs["pypy"]["ext"]),
+                                 ("PyPy3", 73, ".py"))
+                self.assertEqual((langs["pypy"]["run"], langs["pypy"]["run_reason"]), (run, reason))
 
     def test_failed_save_keeps_existing_file(self):
         target = Path(self.root) / "4321.py"

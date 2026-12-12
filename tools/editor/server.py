@@ -84,6 +84,25 @@ def find_gxx():
 CONFIG["gxx"] = find_gxx()
 
 
+def find_pypy():
+    """Path to PyPy 3: PATH first, then winget's PyPy folders (an old shell's PATH may predate it)."""
+    for name in ("pypy3", "pypy"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for base, sub in ((os.environ.get("ProgramFiles"), ("WinGet", "Packages")),
+                      (os.environ.get("LOCALAPPDATA"), ("Microsoft", "WinGet", "Packages"))):
+        if not base:
+            continue
+        for candidate in sorted(Path(base).joinpath(*sub).glob("PyPy.PyPy*/*/pypy3.exe"), reverse=True):
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+CONFIG["pypy"] = find_pypy()
+
+
 # --------------------------------------------------------------------------
 # Running code
 # --------------------------------------------------------------------------
@@ -191,9 +210,13 @@ def build(code, lang):
     """Write `code` to a temp folder and compile it if needed. Always pair with cleanup()."""
     lang = languages.get(lang)
     workdir = tempfile.mkdtemp(prefix="boj-run-")
-    if lang == "py":
+    if languages.LANGUAGES[lang]["ext"] == ".py":
         (Path(workdir) / SCRIPT_NAME).write_text(code, encoding="utf-8", newline="")
-        return Build(workdir, [CONFIG["python"], "-X", "utf8", SCRIPT_NAME])
+        interpreter = CONFIG["python"] if lang == "py" else CONFIG.get("pypy")
+        b = Build(workdir, [interpreter, "-X", "utf8", SCRIPT_NAME])
+        if not interpreter:
+            b.compile_error = "PyPy가 없어 실행할 수 없습니다. 설치 방법은 tools/editor/README.md를 보세요."
+        return b
     b = Build(workdir, [str(Path(workdir) / CPP_EXE)])
     gxx = CONFIG.get("gxx")
     if not gxx:
@@ -513,7 +536,14 @@ def solution_path(number, lang="py"):
 def load_solution(number, lang="py"):
     lang = languages.get(lang)
     path = solution_path(number, lang)
-    others = [key for key in languages.LANGUAGES if key != lang and solution_path(number, key).is_file()]
+    # Other files this problem has, one entry per extension (Python 3 and PyPy3 share <n>.py).
+    exts = {languages.LANGUAGES[lang]["ext"]}
+    others = []
+    for key, spec in languages.LANGUAGES.items():
+        if spec["ext"] not in exts:
+            exts.add(spec["ext"])
+            if solution_path(number, key).is_file():
+                others.append(key)
     result = {"number": number, "lang": lang, "others": others, "path": str(path)}
     if not path.is_file():
         return {**result, "exists": False, "code": languages.LANGUAGES[lang]["starter"]}
@@ -542,13 +572,18 @@ def save_solution(number, code, lang="py"):
     return {"number": number, "lang": languages.get(lang), "saved": True, "path": str(path)}
 
 
+# The CONFIG entry each language needs to run, and the reason shown when it is missing.
+RUNNERS = {"py": ("python", ""), "pypy": ("pypy", "PyPy 없음"), "cpp": ("gxx", "g++ 없음")}
+
+
 def language_list():
     """Each language's table entry plus whether it can run and be formatted on this machine."""
     out = []
     for key, spec in languages.LANGUAGES.items():
-        run_ok = key == "py" or bool(CONFIG.get("gxx"))
+        tool, missing = RUNNERS[key]
+        run_ok = bool(CONFIG.get(tool))
         fmt_ok = find_formatter(key) is not None
-        out.append({"key": key, **spec, "run": run_ok, "run_reason": "" if run_ok else "g++ 없음",
+        out.append({"key": key, **spec, "run": run_ok, "run_reason": "" if run_ok else missing,
                     "format": fmt_ok, "format_reason": "" if fmt_ok else _formatter_missing(key)})
     return out
 
@@ -557,7 +592,7 @@ def language_list():
 # Formatting
 # --------------------------------------------------------------------------
 
-FORMATTER_NAMES = {"py": "ruff", "cpp": "clang-format"}
+FORMATTER_NAMES = {"py": "ruff", "pypy": "ruff", "cpp": "clang-format"}
 FORMATTER_INSTALL = "pip install ruff clang-format"
 FORMAT_TIMEOUT = 20
 
@@ -580,7 +615,7 @@ def _find_clang_format():
 
 def find_formatter(lang):
     """Command line that formats stdin to stdout for `lang`, or None when the tool is missing."""
-    if lang == "py":
+    if lang in ("py", "pypy"):
         if importlib.util.find_spec("ruff") is None:
             return None
         return [sys.executable, "-m", "ruff", "format", "--stdin-filename", SCRIPT_NAME, "-"]
@@ -791,7 +826,7 @@ def _detect_python_version(python):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Local editor/runner for Baekjoon practice (Python 3, C++17)")
+    ap = argparse.ArgumentParser(description="Local editor/runner for Baekjoon practice (Python 3, PyPy3, C++17)")
     ap.add_argument("--root", default=str(DEFAULT_ROOT),
                     help="folder where <problem>.py / <problem>.cpp solutions are loaded/saved (default: repo root)")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
@@ -799,6 +834,7 @@ def main(argv=None):
     ap.add_argument("--python", default=sys.executable, help="Python 3 interpreter used to run code")
     ap.add_argument("--gxx", default=None,
                     help="g++ used to compile C++ (default: PATH, then C:\\WinLibs\\mingw64\\bin, then winget's WinLibs)")
+    ap.add_argument("--pypy", default=None, help="PyPy 3 used for PyPy3 (default: pypy3 on PATH, then winget's PyPy)")
     ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
     args = ap.parse_args(argv)
@@ -811,11 +847,17 @@ def main(argv=None):
         gxx = shutil.which(args.gxx)
         if not gxx:
             ap.error(f"--gxx not found: {args.gxx}")
+    pypy = CONFIG["pypy"]
+    if args.pypy:
+        pypy = shutil.which(args.pypy)
+        if not pypy:
+            ap.error(f"--pypy not found: {args.pypy}")
     CONFIG.update({
         "root": root,
         "cache_dir": Path(args.cache_dir).resolve(),
         "python": args.python,
         "gxx": gxx,
+        "pypy": pypy,
         "timeout": args.timeout,
         "python_version": _detect_python_version(args.python),
     })
@@ -826,6 +868,7 @@ def main(argv=None):
     print(f"  solutions: {root}", flush=True)
     print(f"  python:    {args.python} ({CONFIG['python_version']})", flush=True)
     print(f"  g++:       {gxx or '없음 (C++ 실행 꺼짐)'}", flush=True)
+    print(f"  pypy:      {pypy or '없음 (PyPy3 실행 꺼짐)'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
