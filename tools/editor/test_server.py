@@ -125,6 +125,76 @@ class JudgeTests(unittest.TestCase):
         self.assertEqual([r["status"] for r in server.judge(ECHO, samples)], ["AC", "WA"])
         self.assertEqual(server.judge("raise SystemExit(3)\n", samples[:1])[0]["status"], "RE")
 
+    def test_custom_tests_run_after_samples(self):
+        code = ("import sys\ns = sys.stdin.read()\nif s.strip() == 'boom':\n    raise SystemExit(3)\n"
+                "sys.stdout.write(s)\n")
+        samples = [{"input": "a\n", "output": "a\n"}, {"input": "a\n", "output": "b\n"}]
+        tests = [{"id": "t1", "input": "x\n", "expected": "x\n"}, {"id": "t2", "input": "y\n", "expected": None},
+                 {"id": "t3", "input": "boom\n", "expected": None}]
+        res = server.judge(code, samples, tests=tests)
+        self.assertEqual([(r["kind"], r["index"], r["status"]) for r in res],
+                         [("sample", 1, "AC"), ("sample", 2, "WA"), ("custom", 1, "AC"), ("custom", 2, "RUN"),
+                          ("custom", 3, "RE")])
+        self.assertEqual([r.get("id") for r in res[2:]], ["t1", "t2", "t3"])
+        self.assertEqual((res[3]["verdict"], res[3]["stdout"], res[3]["expected"]), ("실행됨", "y\n", None))
+        self.assertEqual(server.judge_summary(res), {"passed": 2, "total": 3, "ran": 2})
+
+    def test_custom_tests_share_a_compile_error(self):
+        with mock.patch.dict(server.CONFIG, {"gxx": None}):
+            res = server.judge("int main(){}\n", [], lang="cpp", tests=[{"id": "a", "input": "", "expected": None}])
+        self.assertEqual([(r["kind"], r["status"]) for r in res], [("custom", "CE")])
+
+
+class TestStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        patcher = mock.patch.dict(server.CONFIG, {"tests_dir": Path(self.dir)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_save_and_load(self):
+        tests = [{"id": "a1", "input": "1 2\r\n", "expected": "3\n"}, {"id": "b_2", "input": "x", "expected": None}]
+        saved = server.save_tests("1000", tests)
+        self.assertEqual(saved[0]["input"], "1 2\n")
+        self.assertEqual(server.load_tests("1000"), saved)
+        data = json.loads((Path(self.dir) / "1000.json").read_text(encoding="utf-8"))
+        self.assertEqual((data["version"], data["tests"]), (1, saved))
+        self.assertEqual(server.save_tests("1000", []), [])
+        self.assertFalse((Path(self.dir) / "1000.json").exists())
+
+    def test_limits_and_shape(self):
+        bad = [
+            [{"id": f"t{i}", "input": "", "expected": None} for i in range(51)],
+            [{"id": "a", "input": "x" * (1024 * 1024 + 1), "expected": None}],
+            [{"id": "a", "input": "", "expected": "가" * (400 * 1024)}],
+            [{"id": "../x", "input": "", "expected": None}],
+            [{"id": "a", "input": 1, "expected": None}],
+            [{"id": "a", "input": "", "expected": None}, {"id": "a", "input": "", "expected": None}],
+            "nope",
+        ]
+        for tests in bad:
+            with self.subTest(tests=str(tests)[:40]):
+                with self.assertRaises(ValueError):
+                    server.save_tests("1000", tests)
+        self.assertEqual(len(server.save_tests("1000", [{"id": f"t{i}", "input": "", "expected": None}
+                                                         for i in range(50)])), 50)
+
+    def test_damaged_file_loads_as_empty(self):
+        for content in ("{", "[]", '{"tests": [{"id": 1}]}', '{"tests": "x"}'):
+            with self.subTest(content=content):
+                (Path(self.dir) / "1000.json").write_text(content, encoding="utf-8")
+                self.assertEqual(server.load_tests("1000"), [])
+        self.assertEqual(server.load_tests("9999"), [])
+
+    def test_failed_save_keeps_existing_file(self):
+        server.save_tests("1000", [{"id": "a", "input": "old", "expected": None}])
+        with mock.patch.object(server.os, "replace", side_effect=PermissionError("locked")):
+            with self.assertRaises(OSError):
+                server.save_tests("1000", [{"id": "a", "input": "new", "expected": None}])
+        self.assertEqual(server.load_tests("1000")[0]["input"], "old")
+        self.assertEqual(sorted(p.name for p in Path(self.dir).iterdir()), ["1000.json"])
+
 
 CPP_ECHO = ('#include <bits/stdc++.h>\nusing namespace std;\nint main(){string s,t;'
             'while(getline(cin,s)) t+=s+"\\n"; cout<<t<<"한글\\n";}\n')
@@ -395,6 +465,9 @@ class HttpTests(unittest.TestCase):
         cls.root = tempfile.mkdtemp()
         (Path(cls.root) / "other.txt").write_text("keep", encoding="utf-8")
         server.CONFIG["root"] = Path(cls.root)
+        # Keep the developer's own custom tests out of judge results.
+        cls.tests_dir = tempfile.mkdtemp()
+        server.CONFIG["tests_dir"] = Path(cls.tests_dir)
         cls.httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
         threading.Thread(target=cls.httpd.serve_forever, daemon=True).start()
@@ -404,6 +477,7 @@ class HttpTests(unittest.TestCase):
         cls.httpd.shutdown()
         cls.httpd.server_close()
         shutil.rmtree(cls.root, ignore_errors=True)
+        shutil.rmtree(cls.tests_dir, ignore_errors=True)
 
     def request(self, path, body=None, headers=None):
         h = {"Content-Type": "application/json", "X-BOJ-Editor": "1"}
@@ -521,6 +595,38 @@ class HttpTests(unittest.TestCase):
         self.assertEqual((data["limits"]["py"]["time_sec"], data["limits"]["pypy"]["memory_mb"]), (8.0, 384.0))
         self.assertEqual(data["limits"]["cpp"]["time_sec"], 2.0)
         self.assertNotIn("limits", json.loads((Path(cache) / "problem-1001.json").read_text(encoding="utf-8")))
+
+    def test_tests_api(self):
+        tests_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tests_dir, ignore_errors=True)
+        with mock.patch.dict(server.CONFIG, {"tests_dir": Path(tests_dir)}):
+            self.assertEqual(self.request("/api/tests/1000"), (200, {"tests": []}))
+            body = {"tests": [{"id": "a", "input": "1 2\n", "expected": "3\n"}]}
+            self.assertEqual(self.request("/api/tests/1000", body), (200, body))
+            self.assertEqual(self.request("/api/tests/1000"), (200, body))
+            status, data = self.request("/api/tests/1000", {"tests": [{"id": "a", "input": "x" * (1024 * 1024 + 1),
+                                                                      "expected": None}]})
+            self.assertEqual(status, 400)
+            self.assertIn("1 MB", data["error"])
+            self.assertEqual(self.request("/api/tests/1000", {"tests": "x"})[0], 400)
+            self.assertEqual(self.request("/api/tests/0123")[0], 400)
+            self.assertEqual(self.request("/api/tests/1000", body, {"X-BOJ-Editor": ""})[0], 403)
+            self.assertEqual(self.request("/api/tests/1000")[1], body)
+
+    def test_judge_custom_tests_without_samples(self):
+        cache, tests_dir = tempfile.mkdtemp(), tempfile.mkdtemp()
+        for d in (cache, tests_dir):
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        info = {"number": "1002", "url": "u", "title": "No samples", "samples": [], "version": server.CACHE_VERSION}
+        (Path(cache) / "problem-1002.json").write_text(json.dumps(info), encoding="utf-8")
+        with mock.patch.dict(server.CONFIG, {"cache_dir": Path(cache), "tests_dir": Path(tests_dir)}):
+            self.assertEqual(self.request("/api/judge", {"code": ECHO, "problem": "1002"})[0], 502)
+            server.save_tests("1002", [{"id": "a", "input": "hi\n", "expected": "hi\n"},
+                                       {"id": "b", "input": "yo\n", "expected": None}])
+            status, data = self.request("/api/judge", {"code": ECHO, "problem": "1002"})
+        self.assertEqual(status, 200)
+        self.assertEqual([(r["kind"], r["status"]) for r in data["results"]], [("custom", "AC"), ("custom", "RUN")])
+        self.assertEqual((data["passed"], data["total"], data["ran"]), (1, 1, 1))
 
     def test_rejects_cross_site_requests(self):
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)

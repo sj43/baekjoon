@@ -37,6 +37,8 @@ import statement
 HERE = Path(__file__).resolve().parent
 DEFAULT_ROOT = HERE.parent.parent
 DEFAULT_CACHE = HERE / ".cache"
+# Custom tests are personal scratch data: git-ignored, never committed with the solutions.
+DEFAULT_TESTS = HERE / ".local" / "tests"
 STATIC_DIR = HERE / "static"
 
 PROBLEM_RE = re.compile(r"^[1-9][0-9]{0,5}$")
@@ -54,6 +56,7 @@ MAX_BODY = 2 * 1024 * 1024
 CONFIG = {
     "root": DEFAULT_ROOT,
     "cache_dir": DEFAULT_CACHE,
+    "tests_dir": DEFAULT_TESTS,
     "python": sys.executable,
     "timeout": 10.0,
     "stdout_limit": 2 * 1024 * 1024,
@@ -403,6 +406,7 @@ def outputs_match(actual, expected):
 
 
 def verdict_for(result, expected):
+    """(status, label) for a run; `expected=None` means the output is only shown, not checked."""
     if result.get("compile_error"):
         return "CE", "컴파일 에러"
     if result["timed_out"]:
@@ -411,28 +415,45 @@ def verdict_for(result, expected):
         return "OLE", "출력 초과"
     if result["exit_code"] != 0:
         return "RE", "런타임 에러"
+    if expected is None:
+        return "RUN", "실행됨"
     if outputs_match(result["stdout"], expected):
         return "AC", "맞았습니다!!"
     return "WA", "틀렸습니다"
 
 
-def judge(code, samples, lang="py"):
-    """Build once, then run every sample with the same program (only run time is measured)."""
+def judge(code, samples, lang="py", tests=()):
+    """Build once, then run every sample and then every custom test with the same program.
+
+    Each result carries `kind` ("sample" / "custom") and a 1-based `index` within its kind; custom
+    results also carry the test's `id`. Only run time is measured.
+    """
+    cases = [("sample", i, None, s.get("input", ""), s.get("output", "")) for i, s in enumerate(samples, 1)]
+    cases += [("custom", i, t["id"], t["input"], t["expected"]) for i, t in enumerate(tests, 1)]
     b = build(code, lang)
     try:
         results = []
-        for i, sample in enumerate(samples, 1):
+        for kind, index, test_id, stdin_text, expected in cases:
             if b.compile_error is not None:
                 result = _compile_failure(b, None)
             else:
-                result = execute(b, sample.get("input", ""))
+                result = execute(b, stdin_text)
                 result["compile_error"] = None
-            status, label = verdict_for(result, sample.get("output", ""))
-            result.update({"index": i, "status": status, "verdict": label, "expected": sample.get("output", "")})
+            status, label = verdict_for(result, expected)
+            result.update({"kind": kind, "index": index, "status": status, "verdict": label, "expected": expected})
+            if test_id is not None:
+                result["id"] = test_id
             results.append(result)
         return results
     finally:
         cleanup(b)
+
+
+def judge_summary(results):
+    """Counts for the judge response: only results with an expected output are passed/failed."""
+    checked = [r for r in results if r["expected"] is not None]
+    return {"passed": sum(r["status"] == "AC" for r in checked), "total": len(checked),
+            "ran": len(results) - len(checked)}
 
 
 # --------------------------------------------------------------------------
@@ -659,17 +680,83 @@ def load_solution(number, lang="py"):
     return {**result, "exists": True, "code": code.replace("\r\n", "\n")}
 
 
-def save_solution(number, code, lang="py"):
-    path = solution_path(number, lang)
+def _write_atomic(path, text):
+    """Write to a temp file, then swap it in: a failed write never leaves a partial file."""
     tmp = path.with_name(f".{path.name}.tmp")
-    # Write to a temp file, then swap it in: a failed save never leaves a partial file.
     try:
-        tmp.write_text(code, encoding="utf-8", newline="")
+        tmp.write_text(text, encoding="utf-8", newline="")
         os.replace(tmp, path)
     except OSError:
         tmp.unlink(missing_ok=True)
         raise
+
+
+def save_solution(number, code, lang="py"):
+    path = solution_path(number, lang)
+    _write_atomic(path, code)
     return {"number": number, "lang": languages.get(lang), "saved": True, "path": str(path)}
+
+
+# --------------------------------------------------------------------------
+# Custom tests
+# --------------------------------------------------------------------------
+
+MAX_TESTS = 50
+MAX_TEST_BYTES = 1024 * 1024
+TEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+TESTS_FILE_VERSION = 1
+
+
+def _tests_path(number):
+    if not PROBLEM_RE.match(number):
+        raise ValueError("invalid problem number")
+    return Path(CONFIG["tests_dir"]) / f"{number}.json"
+
+
+def _validate_tests(tests):
+    """Normalized copy of a test list, or ValueError with a message for the page."""
+    if not isinstance(tests, list):
+        raise ValueError("tests must be a list")
+    if len(tests) > MAX_TESTS:
+        raise ValueError(f"테스트는 {MAX_TESTS}개까지 저장할 수 있습니다.")
+    out, ids = [], set()
+    for t in tests:
+        if not isinstance(t, dict):
+            raise ValueError("each test must be an object")
+        test_id, stdin_text, expected = t.get("id"), t.get("input"), t.get("expected")
+        if not isinstance(test_id, str) or not TEST_ID_RE.match(test_id) or test_id in ids:
+            raise ValueError("invalid test id")
+        if not isinstance(stdin_text, str) or not (expected is None or isinstance(expected, str)):
+            raise ValueError("input and expected must be strings")
+        for text in (stdin_text, expected or ""):
+            if len(text.encode("utf-8")) > MAX_TEST_BYTES:
+                raise ValueError("입력과 기대 출력은 각각 1 MB까지입니다.")
+        ids.add(test_id)
+        out.append({"id": test_id, "input": stdin_text.replace("\r\n", "\n"),
+                    "expected": None if expected is None else expected.replace("\r\n", "\n")})
+    return out
+
+
+def load_tests(number):
+    """A problem's custom tests; a missing or damaged file gives an empty list."""
+    path = _tests_path(number)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return _validate_tests(data.get("tests"))
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def save_tests(number, tests):
+    """Replace a problem's custom tests (atomically); an empty list removes the file."""
+    path = _tests_path(number)
+    tests = _validate_tests(tests)
+    if not tests:
+        path.unlink(missing_ok=True)
+        return tests
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_atomic(path, json.dumps({"version": TESTS_FILE_VERSION, "tests": tests}, ensure_ascii=False, indent=1))
+    return tests
 
 
 # The CONFIG entry each language needs to run, and the reason shown when it is missing.
@@ -840,6 +927,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
             info = get_problem(number, refresh="refresh=1" in query)
             return self._json({**info, "limits": problem_limits(info)})
+        m = re.match(r"^/api/tests/(\d+)$", path)
+        if m:
+            if not PROBLEM_RE.match(m.group(1)):
+                return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
+            return self._json({"tests": load_tests(m.group(1))})
         return self._static(path)
 
     def _static(self, path):
@@ -870,6 +962,15 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 PUBLISH_LOCK.release()
 
+        m = re.match(r"^/api/tests/(\d+)$", path)
+        if m:
+            try:
+                return self._json({"tests": save_tests(m.group(1), data.get("tests"))})
+            except ValueError as e:
+                return self._error(HTTPStatus.BAD_REQUEST, str(e))
+            except OSError as e:
+                return self._error(HTTPStatus.INTERNAL_SERVER_ERROR, f"테스트 저장 실패: {e}")
+
         code = data.get("code")
         if not isinstance(code, str):
             return self._error(HTTPStatus.BAD_REQUEST, "missing code")
@@ -899,11 +1000,12 @@ class Handler(BaseHTTPRequestHandler):
             if not PROBLEM_RE.match(number):
                 return self._error(HTTPStatus.BAD_REQUEST, "invalid problem number")
             problem = get_problem(number, need_statement=False)
-            if not problem.get("samples"):
+            samples = problem.get("samples") or []
+            tests = load_tests(number)
+            if not samples and not tests:
                 return self._error(HTTPStatus.BAD_GATEWAY, problem.get("error") or "예제가 없습니다.")
-            results = judge(code, problem["samples"], lang=lang)
-            return self._json({"problem": number, "results": results,
-                               "passed": sum(r["status"] == "AC" for r in results), "total": len(results)})
+            results = judge(code, samples, lang=lang, tests=tests)
+            return self._json({"problem": number, "results": results, **judge_summary(results)})
 
         m = re.match(r"^/api/solution/(\d+)$", path)
         if m:
@@ -938,6 +1040,7 @@ def main(argv=None):
     ap.add_argument("--pypy", default=None, help="PyPy 3 used for PyPy3 (default: pypy3 on PATH, then winget's PyPy)")
     ap.add_argument("--timeout", type=float, default=10.0, help="run time limit in seconds (default: 10)")
     ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE), help="where fetched problem samples are cached")
+    ap.add_argument("--tests-dir", default=str(DEFAULT_TESTS), help="where custom tests are kept (git-ignored)")
     args = ap.parse_args(argv)
 
     root = Path(args.root).resolve()
@@ -956,6 +1059,7 @@ def main(argv=None):
     CONFIG.update({
         "root": root,
         "cache_dir": Path(args.cache_dir).resolve(),
+        "tests_dir": Path(args.tests_dir).resolve(),
         "python": args.python,
         "gxx": gxx,
         "pypy": pypy,
