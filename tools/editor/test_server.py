@@ -138,6 +138,31 @@ class CppTests(unittest.TestCase):
         self.assertEqual((r["exit_code"], r["stdout"]), (0, "100000"))
 
 
+class FormatTests(unittest.TestCase):
+    @unittest.skipUnless(server.find_formatter("py"), "ruff not installed")
+    def test_python(self):
+        self.assertEqual(server.format_code("x=[1,2]\ndef f( a ):\n  return a\n", "py"),
+                         {"code": "x = [1, 2]\n\n\ndef f(a):\n    return a\n"})
+
+    @unittest.skipUnless(server.find_formatter("cpp"), "clang-format not installed")
+    def test_cpp_google_style(self):
+        out = server.format_code("#include<cstdio>\nint main(){\nif(1){puts(\"한글\");}\n}\n", "cpp")["code"]
+        self.assertIn("#include <cstdio>\n", out)
+        self.assertIn("int main() {\n  if (1) {\n", out)
+        self.assertIn('puts("한글");', out)
+        self.assertNotIn("\r", out)
+
+    @unittest.skipUnless(server.find_formatter("py"), "ruff not installed")
+    def test_syntax_error_returns_error(self):
+        result = server.format_code("def f(:\n", "py")
+        self.assertIn("error", result)
+        self.assertNotIn("code", result)
+
+    def test_missing_tool_returns_install_hint(self):
+        with mock.patch.object(server, "find_formatter", return_value=None):
+            self.assertIn("pip install ruff clang-format", server.format_code("x=1\n", "py")["error"])
+
+
 class ProblemTests(unittest.TestCase):
     def setUp(self):
         self.cache = tempfile.mkdtemp()
@@ -294,7 +319,19 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"Content-Type": "text/plain"})[0], 403)
         self.assertEqual(self.request("/api/run", {"code": ECHO}, {"Origin": "https://evil.example"})[0], 403)
+        self.assertEqual(self.request("/api/format", {"code": ECHO}, {"X-BOJ-Editor": ""})[0], 403)
         self.assertEqual(self.request("/api/config", headers={"Host": "evil.example"})[0], 403)
+
+    def test_format_endpoint(self):
+        with mock.patch.object(server, "find_formatter", return_value=None):
+            status, data = self.request("/api/format", {"code": "x=1\n", "lang": "py"})
+        self.assertEqual(status, 400)
+        self.assertIn("pip install", data["error"])
+        langs = {l["key"]: l for l in self.request("/api/config")[1]["languages"]}
+        self.assertEqual(langs["py"]["format"], bool(server.find_formatter("py")))
+        self.assertEqual(langs["cpp"]["format"], bool(server.find_formatter("cpp")))
+        if server.find_formatter("py"):
+            self.assertEqual(self.request("/api/format", {"code": "x=1\n", "lang": "py"}), (200, {"code": "x = 1\n"}))
 
 
 if __name__ == "__main__":

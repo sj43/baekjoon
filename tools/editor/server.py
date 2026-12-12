@@ -7,6 +7,7 @@ Only the Python standard library is used.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import platform
@@ -15,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
 import time
@@ -538,7 +540,9 @@ def tool_status(lang):
         run_ok, run_reason = True, ""
     else:
         run_ok, run_reason = (True, "") if CONFIG.get("gxx") else (False, "g++ 없음")
-    return run_ok, run_reason, False, "정렬 도구 없음"
+    fmt_ok = find_formatter(lang) is not None
+    fmt_reason = "" if fmt_ok else f"{FORMATTER_NAMES[lang]} 없음: {FORMATTER_INSTALL}"
+    return run_ok, run_reason, fmt_ok, fmt_reason
 
 
 def language_list():
@@ -549,6 +553,58 @@ def language_list():
                     "mode": spec["mode"], "indent": spec["indent"], "starter": spec["starter"],
                     "run": run_ok, "run_reason": run_reason, "format": fmt_ok, "format_reason": fmt_reason})
     return out
+
+
+# --------------------------------------------------------------------------
+# Formatting
+# --------------------------------------------------------------------------
+
+FORMATTER_NAMES = {"py": "ruff", "cpp": "clang-format"}
+FORMATTER_INSTALL = "pip install ruff clang-format"
+FORMAT_TIMEOUT = 20
+
+
+def _find_clang_format():
+    found = shutil.which("clang-format")
+    if found:
+        return found
+    exe = "clang-format.exe" if os.name == "nt" else "clang-format"
+    scheme = f"{os.name}_user" if os.name == "nt" else "posix_user"
+    for scripts in (sysconfig.get_path("scripts"), sysconfig.get_path("scripts", scheme)):
+        if scripts and (Path(scripts) / exe).is_file():
+            return str(Path(scripts) / exe)
+    return None
+
+
+def find_formatter(lang):
+    """Command line that formats stdin to stdout for `lang`, or None when the tool is missing."""
+    if lang == "py":
+        if importlib.util.find_spec("ruff") is None:
+            return None
+        return [sys.executable, "-m", "ruff", "format", "--stdin-filename", SCRIPT_NAME, "-"]
+    if lang == "cpp":
+        path = _find_clang_format()
+        return [path, f"--assume-filename={CPP_SOURCE}", "--style=Google"] if path else None
+    return None
+
+
+def format_code(code, lang):
+    """{"code": formatted} or {"error": message}; the caller's code is never partially changed."""
+    lang = languages.get(lang)
+    argv = find_formatter(lang)
+    if not argv:
+        return {"error": f"{FORMATTER_NAMES[lang]} 없음: {FORMATTER_INSTALL}"}
+    try:
+        r = subprocess.run(argv, input=code.encode("utf-8"), capture_output=True, timeout=FORMAT_TIMEOUT,
+                           cwd=tempfile.gettempdir())
+    except subprocess.TimeoutExpired:
+        return {"error": "정렬 시간 초과"}
+    except OSError as e:
+        return {"error": f"{FORMATTER_NAMES[lang]}를 실행할 수 없습니다: {e}"}
+    if r.returncode != 0:
+        message = r.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n").strip()
+        return {"error": message or f"{FORMATTER_NAMES[lang]} 실패 (exit {r.returncode})"}
+    return {"code": r.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")}
 
 
 # --------------------------------------------------------------------------
@@ -683,6 +739,13 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(stdin_text, str):
                 return self._error(HTTPStatus.BAD_REQUEST, "input must be a string")
             return self._json(run_code(code, stdin_text, lang=lang))
+
+        if path == "/api/format":
+            result = format_code(code, lang)
+            if "error" not in result:
+                return self._json(result)
+            missing = find_formatter(lang) is None
+            return self._json(result, HTTPStatus.BAD_REQUEST if missing else HTTPStatus.UNPROCESSABLE_ENTITY)
 
         if path == "/api/judge":
             number = str(data.get("problem", ""))
