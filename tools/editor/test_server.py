@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import shutil
@@ -143,6 +144,14 @@ class JudgeTests(unittest.TestCase):
         with mock.patch.dict(server.CONFIG, {"gxx": None}):
             res = server.judge("int main(){}\n", [], lang="cpp", tests=[{"id": "a", "input": "", "expected": None}])
         self.assertEqual([(r["kind"], r["status"]) for r in res], [("custom", "CE")])
+        self.assertEqual(server.judge_summary(res)["broken"], 1)
+
+    def test_empty_expected_output_is_checked(self):
+        # "" expects no output, unlike None (output only): a silent run passes, a printing one fails.
+        tests = [{"id": "s", "input": "", "expected": ""}, {"id": "p", "input": "x\n", "expected": ""}]
+        res = server.judge(ECHO, [], tests=tests)
+        self.assertEqual([r["status"] for r in res], ["AC", "WA"])
+        self.assertEqual(server.judge_summary(res), {"passed": 1, "total": 2, "ran": 0, "broken": 0})
 
 
 class TestStoreTests(unittest.TestCase):
@@ -203,6 +212,23 @@ class TestStoreTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 server.save_tests("1000", [{"id": "a", "input": "new", "expected": None}])
         self.assertEqual(server.load_tests("1000")[0]["input"], "old")
+        self.assertEqual(sorted(p.name for p in Path(self.dir).iterdir()), ["1000.json"])
+
+    def test_overlapping_saves_use_their_own_temp_files(self):
+        # A second save of the same file starts while the first is about to swap its temp file in.
+        real_replace = os.replace
+        temps = []
+
+        def replace(src, dst):
+            temps.append(str(src))
+            if len(temps) == 1:
+                server.save_tests("1000", [{"id": "b", "input": "second", "expected": None}])
+            real_replace(src, dst)
+
+        with mock.patch.object(server.os, "replace", side_effect=replace):
+            server.save_tests("1000", [{"id": "a", "input": "first", "expected": None}])
+        self.assertEqual(len(set(temps)), 2)
+        self.assertEqual(server.load_tests("1000"), [{"id": "a", "input": "first", "expected": None}])
         self.assertEqual(sorted(p.name for p in Path(self.dir).iterdir()), ["1000.json"])
 
 
@@ -295,6 +321,27 @@ class FindGxxTests(unittest.TestCase):
         with mock.patch.object(server.shutil, "which", return_value=None), \
                 mock.patch.dict(server.os.environ, {"ProgramFiles": "", "LOCALAPPDATA": "", "SystemDrive": tmp}):
             self.assertEqual(server.find_gxx(), str(bin_dir / "g++.exe"))
+
+
+class FindPypyTests(unittest.TestCase):
+    def test_path_then_winget(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        exe = (Path(tmp) / "Microsoft" / "WinGet" / "Packages" / "PyPy.PyPy.3.11_Microsoft.Winget.Source_8wekyb3d8bbwe"
+               / "pypy3.11-v8.0.1-win64" / "pypy3.exe")
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"")
+        with mock.patch.dict(server.os.environ, {"ProgramFiles": tmp, "LOCALAPPDATA": tmp}):
+            with mock.patch.object(server.shutil, "which", return_value=None):
+                self.assertEqual(server.find_pypy(), str(exe))
+            with mock.patch.object(server.shutil, "which", side_effect={"pypy3": "pypy3-on-path"}.get):
+                self.assertEqual(server.find_pypy(), "pypy3-on-path")
+
+    def test_bare_pypy_on_path_is_not_used(self):
+        # A bare `pypy` is often Python 2; with no pypy3 and no winget install there is no PyPy3.
+        with mock.patch.object(server.shutil, "which", side_effect={"pypy": "pypy2-on-path"}.get), \
+                mock.patch.dict(server.os.environ, {"ProgramFiles": "", "LOCALAPPDATA": ""}):
+            self.assertIsNone(server.find_pypy())
 
 
 @unittest.skipUnless(server.CONFIG["gxx"], "g++ not installed")
@@ -649,6 +696,28 @@ class HttpTests(unittest.TestCase):
         with mock.patch.dict(server.CONFIG, {"tests_dir": Path(tests_dir)}):
             self.assertEqual(self.request("/api/tests/1000", body)[0], 200)
             self.assertEqual(self.request("/api/tests/1000")[1], body)
+
+    def post_headers_only(self, path, length):
+        # Claims a `length`-byte body but sends none: a capped route answers before reading it.
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", path)
+        for name, value in (("Content-Type", "application/json"), ("X-BOJ-Editor", "1"),
+                            ("Content-Length", str(length))):
+            conn.putheader(name, value)
+        conn.endheaders()
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read())
+
+    def test_oversize_bodies_are_rejected(self):
+        tests_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tests_dir, ignore_errors=True)
+        with mock.patch.dict(server.CONFIG, {"tests_dir": Path(tests_dir)}):
+            status, data = self.post_headers_only("/api/tests/1000", server.MAX_TESTS_BODY + 1)
+        self.assertEqual((status, data["error"]), (400, "bad request: request too large"))
+        self.assertEqual(list(Path(tests_dir).iterdir()), [])
+        status, data = self.post_headers_only("/api/run", server.MAX_BODY + 1)
+        self.assertEqual((status, data["error"]), (400, "bad request: request too large"))
 
     def test_unreadable_tests_file_is_reported_not_skipped(self):
         cache, tests_dir = tempfile.mkdtemp(), tempfile.mkdtemp()

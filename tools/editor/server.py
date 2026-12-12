@@ -89,11 +89,13 @@ CONFIG["gxx"] = find_gxx()
 
 
 def find_pypy():
-    """Path to PyPy 3: PATH first, then winget's PyPy folders (an old shell's PATH may predate it)."""
-    for name in ("pypy3", "pypy"):
-        found = shutil.which(name)
-        if found:
-            return found
+    """Path to PyPy 3: `pypy3` on PATH first, then winget's PyPy folders (an old shell's PATH may predate it).
+
+    A bare `pypy` is not looked up: on many systems it is PyPy for Python 2.
+    """
+    found = shutil.which("pypy3")
+    if found:
+        return found
     for base, sub in ((os.environ.get("ProgramFiles"), ("WinGet", "Packages")),
                       (os.environ.get("LOCALAPPDATA"), ("Microsoft", "WinGet", "Packages"))):
         if not base:

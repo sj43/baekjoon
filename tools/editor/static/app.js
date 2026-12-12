@@ -408,6 +408,7 @@
     setBusy(true, "실행 중…");
     hideAdvice();
     const lang = state.lang;
+    const problem = state.problem;
     try {
       fixIndentTabs("실행");
       await flushAutoSave();
@@ -422,8 +423,9 @@
       $("stderr-wrap").hidden = !r.stderr;
       setRunStatus(resultChips(r, lang));
       showAdvice([r], lang);
+      // The problem the run was started on: one opened meanwhile must not get this output.
       state.lastRun = {
-        problem: state.problem, input: stdinText, stdout: r.stdout,
+        problem, input: stdinText, stdout: r.stdout,
         ok: !r.compile_error && !r.timed_out && !r.output_exceeded && r.exit_code === 0,
       };
     } catch (e) {
@@ -448,6 +450,7 @@
       await flushAutoSave();
       // The suite as of this save, which is what the server then judges: edits made meanwhile must not count.
       const tests = testsSnapshot();
+      const judgedTests = new Map(state.tests.map((t) => [t.id, { input: t.input, expected: t.expected }]));
       if (!(await saveTests())) {
         notify("내 테스트를 저장하지 못해 채점을 멈췄습니다.");
         return;
@@ -464,7 +467,7 @@
         return;
       }
       renderSamples(data.results, lang);
-      renderTestResults(data.results, lang);
+      renderTestResults(data.results, lang, judgedTests);
       const ce = data.results.length && data.results[0].status === "CE";
       // Output-only tests are not passed or failed, but a crash or timeout in one still fails the run.
       const broken = data.broken;
@@ -482,7 +485,10 @@
         ` ${parts.join(" · ")}${spjNote()}`, ...maxUsage(data.results, lang));
       setRunStatus(chip(ce ? "컴파일 에러" : `${data.passed}/${data.total}${data.ran ? ` +${data.ran}` : ""}`, all ? "ok" : "bad"));
       showAdvice(data.results, lang);
-      if (all) state.judged = { problem, lang, code, tests };
+      // A pass counts only if the server judged every test of the snapshot, with the same expected output.
+      const custom = new Map(data.results.filter((r) => r.kind === "custom").map((r) => [r.id, r]));
+      const complete = [...judgedTests].every(([id, t]) => custom.has(id) && custom.get(id).expected === t.expected);
+      if (all && complete) state.judged = { problem, lang, code, tests };
     } catch (e) {
       setRunStatus(chip(`오류: ${e.message}`, "bad"));
     } finally {
@@ -668,6 +674,7 @@
   let testsPending = false; // edits not yet sent to the server
   let testsQueue = Promise.resolve(true);
   let testsReady = false; // state.tests holds the current problem's saved suite: only then may it be edited
+  let testsLoad = 0; // the latest loadTests call: an older one (even for the same problem) must not apply
 
   const newTestId = () => `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
   // What a judge pass was measured against: editing any test means the pass no longer counts.
@@ -685,6 +692,7 @@
   }
 
   async function loadTests(n) {
+    const load = ++testsLoad;
     // Send the previous problem's last edits; a failure is reported there and must not block judging this one.
     testsQueue = saveTests().then(() => true);
     testsPending = false;
@@ -696,14 +704,14 @@
     try {
       await testsQueue; // an earlier visit's save of this problem lands before it is read back
       const data = await api(`/api/tests/${n}`);
-      if (n !== state.testsProblem) return;
+      if (load !== testsLoad) return;
       state.tests = data.tests || [];
       testsReady = true;
     } catch (e) {
       // Editing stays off: a save now would replace the suite that could not be read.
-      if (n === state.testsProblem) setTestsStatus(`불러오지 못했습니다: ${e.message}`, "bad");
+      if (load === testsLoad) setTestsStatus(`불러오지 못했습니다: ${e.message}`, "bad");
     }
-    if (n === state.testsProblem) renderTests();
+    if (load === testsLoad) renderTests();
   }
 
   function scheduleTestsSave() {
@@ -830,11 +838,15 @@
   }
 
   // Fill each test card's result area in place, so a textarea being edited keeps its focus.
-  function renderTestResults(results, lang) {
+  // `judged` maps test ids to the input and expected output they were judged with: a test edited since
+  // keeps no result, so an old verdict or output never shows on its new text.
+  function renderTestResults(results, lang, judged) {
     const cards = new Map([...$("my-tests").children].map((c) => [c.dataset.id, c]));
     for (const r of results.filter((x) => x.kind === "custom")) {
       const card = cards.get(r.id);
-      if (!card) continue;
+      const t = state.tests.find((x) => x.id === r.id);
+      const was = judged.get(r.id);
+      if (!card || !t || !was || t.input !== was.input || t.expected !== was.expected) continue;
       card.className = `sample test-card ${r.status}`;
       const parts = [el("div", { class: "sample-head" },
         el("span", { class: `verdict ${r.status}`, text: r.verdict }), ...(r.compile_error ? [] : usageChips(r, lang)))];
