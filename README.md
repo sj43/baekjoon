@@ -23,7 +23,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 63문제
+총 66문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -87,6 +87,9 @@ python tools\editor\server.py --port 8765
 | [14953](https://www.acmicpc.net/problem/14953) | Game Map | C++ | [14953.cpp](14953.cpp) |
 | [14954](https://www.acmicpc.net/problem/14954) | Happy Number | C++ | [14954.cpp](14954.cpp) |
 | [14961](https://www.acmicpc.net/problem/14961) | Untangling Chain | C++ | [14961.cpp](14961.cpp) |
+| [15649](https://www.acmicpc.net/problem/15649) | N과 M (1) | Python 3 | [15649.py](15649.py) |
+| [15651](https://www.acmicpc.net/problem/15651) | N과 M (3) | Python 3 | [15651.py](15651.py) |
+| [15652](https://www.acmicpc.net/problem/15652) | N과 M (4) | Python 3 | [15652.py](15652.py) |
 | [16360](https://www.acmicpc.net/problem/16360) | Go Latin | C++ | [16360.cpp](16360.cpp) |
 | [16503](https://www.acmicpc.net/problem/16503) | 괄호 없는 사칙연산 | C++ | [16503.cpp](16503.cpp) |
 | [16504](https://www.acmicpc.net/problem/16504) | 종이접기 | C++ | [16504.cpp](16504.cpp) |
