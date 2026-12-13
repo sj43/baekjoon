@@ -24,7 +24,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 68문제
+총 69문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -58,6 +58,7 @@ python tools\editor\server.py --port 8765
 | [2512](https://www.acmicpc.net/problem/2512) | 예산 | C++ | [2512.cpp](2512.cpp) |
 | [2557](https://www.acmicpc.net/problem/2557) | Hello World | C++ | [2557.cpp](2557.cpp) |
 | [2579](https://www.acmicpc.net/problem/2579) | 계단 오르기 | C++ | [2579.cpp](2579.cpp) |
+| [2580](https://www.acmicpc.net/problem/2580) | 스도쿠 | Python 3 | [2580.py](2580.py) |
 | [2667](https://www.acmicpc.net/problem/2667) | 단지번호붙이기 | C++ | [2667.cpp](2667.cpp) |
 | [2751](https://www.acmicpc.net/problem/2751) | 수 정렬하기 2 | Python 3 | [2751.py](2751.py) |
 | [2805](https://www.acmicpc.net/problem/2805) | 나무 자르기 | C++ | [2805.cpp](2805.cpp) |
