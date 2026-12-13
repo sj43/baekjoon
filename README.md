@@ -24,10 +24,11 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 69문제
+총 72문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
+| [1005](https://www.acmicpc.net/problem/1005) | ACM Craft | Python 3 | [1005.py](1005.py) |
 | [1012](https://www.acmicpc.net/problem/1012) | 유기농 배추 | Python 3 | [1012.py](1012.py) |
 | [1014](https://www.acmicpc.net/problem/1014) | 컨닝 | Python 3 | [1014.py](1014.py) |
 | [1074](https://www.acmicpc.net/problem/1074) | Z | C++ | [1074.cpp](1074.cpp) |
@@ -81,6 +82,7 @@ python tools\editor\server.py --port 8765
 | [11517](https://www.acmicpc.net/problem/11517) | Positive Con Sequences | Python 3 | [11517.py](11517.py) |
 | [11717](https://www.acmicpc.net/problem/11717) | Wall Making Game | C++ | [11717.cpp](11717.cpp) |
 | [11723](https://www.acmicpc.net/problem/11723) | 집합 | Python 3 | [11723.py](11723.py) |
+| [11725](https://www.acmicpc.net/problem/11725) | 트리의 부모 찾기 | Python 3 | [11725.py](11725.py) |
 | [11726](https://www.acmicpc.net/problem/11726) | 2×n 타일링 | C++ | [11726.cpp](11726.cpp) |
 | [14500](https://www.acmicpc.net/problem/14500) | 테트로미노 | C++ | [14500.cpp](14500.cpp) |
 | [14746](https://www.acmicpc.net/problem/14746) | Closest Pair | C++ | [14746.cpp](14746.cpp) |
@@ -92,6 +94,7 @@ python tools\editor\server.py --port 8765
 | [14954](https://www.acmicpc.net/problem/14954) | Happy Number | C++ | [14954.cpp](14954.cpp) |
 | [14961](https://www.acmicpc.net/problem/14961) | Untangling Chain | C++ | [14961.cpp](14961.cpp) |
 | [15649](https://www.acmicpc.net/problem/15649) | N과 M (1) | Python 3 | [15649.py](15649.py) |
+| [15650](https://www.acmicpc.net/problem/15650) | N과 M (2) | Python 3 | [15650.py](15650.py) |
 | [15651](https://www.acmicpc.net/problem/15651) | N과 M (3) | Python 3 | [15651.py](15651.py) |
 | [15652](https://www.acmicpc.net/problem/15652) | N과 M (4) | Python 3 | [15652.py](15652.py) |
 | [16360](https://www.acmicpc.net/problem/16360) | Go Latin | C++ | [16360.cpp](16360.cpp) |
