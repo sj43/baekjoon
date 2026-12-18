@@ -24,7 +24,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 79문제
+총 81문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -59,6 +59,7 @@ python tools\editor\server.py --port 8765
 | [2309](https://www.acmicpc.net/problem/2309) | 일곱 난쟁이 | C++ | [2309.cpp](2309.cpp) |
 | [2512](https://www.acmicpc.net/problem/2512) | 예산 | C++ | [2512.cpp](2512.cpp) |
 | [2557](https://www.acmicpc.net/problem/2557) | Hello World | C++ | [2557.cpp](2557.cpp) |
+| [2559](https://www.acmicpc.net/problem/2559) | 수열 | Python 3 | [2559.py](2559.py) |
 | [2565](https://www.acmicpc.net/problem/2565) | 전깃줄 | Python 3 | [2565.py](2565.py) |
 | [2579](https://www.acmicpc.net/problem/2579) | 계단 오르기 | C++ | [2579.cpp](2579.cpp) |
 | [2580](https://www.acmicpc.net/problem/2580) | 스도쿠 | Python 3 | [2580.py](2580.py) |
@@ -84,6 +85,7 @@ python tools\editor\server.py --port 8765
 | [11399](https://www.acmicpc.net/problem/11399) | ATM | Python 3 | [11399.py](11399.py) |
 | [11517](https://www.acmicpc.net/problem/11517) | Positive Con Sequences | Python 3 | [11517.py](11517.py) |
 | [11659](https://www.acmicpc.net/problem/11659) | 구간 합 구하기 4 | Python 3 | [11659.py](11659.py) |
+| [11660](https://www.acmicpc.net/problem/11660) | 구간 합 구하기 5 | Python 3 | [11660.py](11660.py) |
 | [11717](https://www.acmicpc.net/problem/11717) | Wall Making Game | C++ | [11717.cpp](11717.cpp) |
 | [11723](https://www.acmicpc.net/problem/11723) | 집합 | Python 3 | [11723.py](11723.py) |
 | [11725](https://www.acmicpc.net/problem/11725) | 트리의 부모 찾기 | Python 3 | [11725.py](11725.py) |
