@@ -24,7 +24,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 72문제
+총 77문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -40,6 +40,7 @@ python tools\editor\server.py --port 8765
 | [1514](https://www.acmicpc.net/problem/1514) | 자물쇠 | C++ | [1514.cpp](1514.cpp) |
 | [1654](https://www.acmicpc.net/problem/1654) | 랜선 자르기 | C++ | [1654.cpp](1654.cpp) |
 | [1697](https://www.acmicpc.net/problem/1697) | 숨바꼭질 | C++ | [1697.cpp](1697.cpp) |
+| [1904](https://www.acmicpc.net/problem/1904) | 01타일 | Python 3 | [1904.py](1904.py) |
 | [1912](https://www.acmicpc.net/problem/1912) | 연속합 | C++ | [1912.cpp](1912.cpp) |
 | [1920](https://www.acmicpc.net/problem/1920) | 수 찾기 | C++ | [1920.cpp](1920.cpp) |
 | [1927](https://www.acmicpc.net/problem/1927) | 최소 힙 | Python 3 | [1927.py](1927.py) |
@@ -58,6 +59,7 @@ python tools\editor\server.py --port 8765
 | [2309](https://www.acmicpc.net/problem/2309) | 일곱 난쟁이 | C++ | [2309.cpp](2309.cpp) |
 | [2512](https://www.acmicpc.net/problem/2512) | 예산 | C++ | [2512.cpp](2512.cpp) |
 | [2557](https://www.acmicpc.net/problem/2557) | Hello World | C++ | [2557.cpp](2557.cpp) |
+| [2565](https://www.acmicpc.net/problem/2565) | 전깃줄 | Python 3 | [2565.py](2565.py) |
 | [2579](https://www.acmicpc.net/problem/2579) | 계단 오르기 | C++ | [2579.cpp](2579.cpp) |
 | [2580](https://www.acmicpc.net/problem/2580) | 스도쿠 | Python 3 | [2580.py](2580.py) |
 | [2667](https://www.acmicpc.net/problem/2667) | 단지번호붙이기 | C++ | [2667.cpp](2667.cpp) |
@@ -71,6 +73,7 @@ python tools\editor\server.py --port 8765
 | [9019](https://www.acmicpc.net/problem/9019) | DSLR | Python 3 | [9019.py](9019.py) |
 | [9095](https://www.acmicpc.net/problem/9095) | 1, 2, 3 더하기 | C++ | [9095.cpp](9095.cpp) |
 | [9184](https://www.acmicpc.net/problem/9184) | 신나는 함수 실행 | C++ | [9184.cpp](9184.cpp) |
+| [9461](https://www.acmicpc.net/problem/9461) | 파도반 수열 | Python 3 | [9461.py](9461.py) |
 | [9465](https://www.acmicpc.net/problem/9465) | 스티커 | C++ | [9465.cpp](9465.cpp) |
 | [10815](https://www.acmicpc.net/problem/10815) | 숫자 카드 | C++ | [10815.cpp](10815.cpp) |
 | [10816](https://www.acmicpc.net/problem/10816) | 숫자 카드 2 | C++ | [10816.cpp](10816.cpp) |
@@ -80,6 +83,7 @@ python tools\editor\server.py --port 8765
 | [11053](https://www.acmicpc.net/problem/11053) | 가장 긴 증가하는 부분 수열 | C++ | [11053.cpp](11053.cpp) |
 | [11399](https://www.acmicpc.net/problem/11399) | ATM | Python 3 | [11399.py](11399.py) |
 | [11517](https://www.acmicpc.net/problem/11517) | Positive Con Sequences | Python 3 | [11517.py](11517.py) |
+| [11659](https://www.acmicpc.net/problem/11659) | 구간 합 구하기 4 | Python 3 | [11659.py](11659.py) |
 | [11717](https://www.acmicpc.net/problem/11717) | Wall Making Game | C++ | [11717.cpp](11717.cpp) |
 | [11723](https://www.acmicpc.net/problem/11723) | 집합 | Python 3 | [11723.py](11723.py) |
 | [11725](https://www.acmicpc.net/problem/11725) | 트리의 부모 찾기 | Python 3 | [11725.py](11725.py) |
@@ -100,4 +104,5 @@ python tools\editor\server.py --port 8765
 | [16360](https://www.acmicpc.net/problem/16360) | Go Latin | C++ | [16360.cpp](16360.cpp) |
 | [16503](https://www.acmicpc.net/problem/16503) | 괄호 없는 사칙연산 | C++ | [16503.cpp](16503.cpp) |
 | [16504](https://www.acmicpc.net/problem/16504) | 종이접기 | C++ | [16504.cpp](16504.cpp) |
+| [24416](https://www.acmicpc.net/problem/24416) | 알고리즘 수업 - 피보나치 수 1 | Python 3 | [24416.py](24416.py) |
 <!-- problems:end -->
