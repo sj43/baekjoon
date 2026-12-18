@@ -24,7 +24,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 81문제
+총 82문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -80,6 +80,7 @@ python tools\editor\server.py --port 8765
 | [10816](https://www.acmicpc.net/problem/10816) | 숫자 카드 2 | C++ | [10816.cpp](10816.cpp) |
 | [10828](https://www.acmicpc.net/problem/10828) | 스택 | C++ | [10828.cpp](10828.cpp) |
 | [10844](https://www.acmicpc.net/problem/10844) | 쉬운 계단 수 | C++ | [10844.cpp](10844.cpp) |
+| [10986](https://www.acmicpc.net/problem/10986) | 나머지 합 | Python 3 | [10986.py](10986.py) |
 | [11052](https://www.acmicpc.net/problem/11052) | 카드 구매하기 | C++ | [11052.cpp](11052.cpp) |
 | [11053](https://www.acmicpc.net/problem/11053) | 가장 긴 증가하는 부분 수열 | C++ | [11053.cpp](11053.cpp) |
 | [11399](https://www.acmicpc.net/problem/11399) | ATM | Python 3 | [11399.py](11399.py) |
