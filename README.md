@@ -24,7 +24,7 @@ python tools\editor\server.py --port 8765
 아래 표는 `python tools/editor/readme.py`(또는 에디터의 **커밋 & 푸시**)로 자동 생성됩니다.
 
 <!-- problems:start -->
-총 77문제
+총 79문제
 
 | 번호 | 제목 | 언어 | 풀이 |
 |---:|---|---|---|
@@ -101,8 +101,10 @@ python tools\editor\server.py --port 8765
 | [15650](https://www.acmicpc.net/problem/15650) | N과 M (2) | Python 3 | [15650.py](15650.py) |
 | [15651](https://www.acmicpc.net/problem/15651) | N과 M (3) | Python 3 | [15651.py](15651.py) |
 | [15652](https://www.acmicpc.net/problem/15652) | N과 M (4) | Python 3 | [15652.py](15652.py) |
+| [15654](https://www.acmicpc.net/problem/15654) | N과 M (5) | Python 3 | [15654.py](15654.py) |
 | [16360](https://www.acmicpc.net/problem/16360) | Go Latin | C++ | [16360.cpp](16360.cpp) |
 | [16503](https://www.acmicpc.net/problem/16503) | 괄호 없는 사칙연산 | C++ | [16503.cpp](16503.cpp) |
 | [16504](https://www.acmicpc.net/problem/16504) | 종이접기 | C++ | [16504.cpp](16504.cpp) |
 | [24416](https://www.acmicpc.net/problem/24416) | 알고리즘 수업 - 피보나치 수 1 | Python 3 | [24416.py](24416.py) |
+| [31575](https://www.acmicpc.net/problem/31575) | 도시와 비트코인 | Python 3 | [31575.py](31575.py) |
 <!-- problems:end -->
